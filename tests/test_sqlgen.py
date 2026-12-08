@@ -230,6 +230,97 @@ def test_integer_targets_round_half_away_from_zero(tmp_path):
     assert "cast(exp_orders.tax_dollars as decimal(12,2)) as tax_exact" in model.sql  # double -> decimal already rounds half away from zero
 
 
+# ------------------------------------------------------------ joiner
+
+JOIN_TABLES = {
+    # each side: a match (1), a key only it has (2 / 3), and a NULL key
+    "masters": "select * from (values (1, 'm1'), (2, 'm2 only'), (null, 'm null')) t(k, label)",
+    "details": "select * from (values (1, 'd1'), (3, 'd3 only'), (null, 'd null')) t(k, label)",
+}
+
+
+def joiner_export(join_type: str = "Normal Join", condition: str = "M_K = K", key_default: str | None = None, attributes=None) -> Export:
+    x = Export()
+    x.source("MASTERS", [("K", "number(p,s)", 9, 0), ("LABEL", "varchar2", 20, 0)])
+    x.source("DETAILS", [("K", "number(p,s)", 9, 0), ("LABEL", "varchar2", 20, 0)])
+    x.source_qualifier("SQ_MASTERS", "MASTERS")
+    x.source_qualifier("SQ_DETAILS", "DETAILS")
+    x.transformation(
+        "JNR",
+        "Joiner",
+        [
+            port("M_K", "INPUT/OUTPUT/MASTER", "decimal", default=key_default),
+            port("M_LABEL", "INPUT/OUTPUT/MASTER", "string"),
+            port("K", "INPUT/OUTPUT", "decimal", default=key_default),
+            port("LABEL", "INPUT/OUTPUT", "string"),
+        ],
+        {"Join Type": join_type, "Join Condition": condition, **(attributes or {})},
+    )
+    x.connect("SQ_MASTERS", "JNR", {"K": "M_K", "LABEL": "M_LABEL"})
+    x.connect("SQ_DETAILS", "JNR", ["K", "LABEL"])
+    x.target("OUT", [("MASTER_LABEL", "varchar2", 20, 0), ("DETAIL_LABEL", "varchar2", 20, 0)])
+    x.connect("JNR", "OUT", {"M_LABEL": "MASTER_LABEL", "LABEL": "DETAIL_LABEL"})
+    return x
+
+
+@pytest.mark.parametrize(
+    "join_type, survivors",
+    [
+        ("Normal Join", {("m1", "d1")}),
+        # Master Outer keeps every DETAIL row; unmatched masters are dropped
+        ("Master Outer Join", {("m1", "d1"), (None, "d3 only"), (None, "d null")}),
+        # Detail Outer keeps every MASTER row; unmatched details are dropped
+        ("Detail Outer Join", {("m1", "d1"), ("m2 only", None), ("m null", None)}),
+        ("Full Outer Join", {("m1", "d1"), ("m2 only", None), ("m null", None), (None, "d3 only"), (None, "d null")}),
+    ],
+)
+def test_join_types_keep_the_right_rows(tmp_path, join_type, survivors):
+    rows, _, _ = run(joiner_export(join_type).read(tmp_path), "OUT", JOIN_TABLES)
+    assert len(rows) == len(survivors)  # no duplicates, and the NULL keys never matched each other
+    assert set(rows) == survivors
+
+
+def test_master_outer_sql_shape(tmp_path):
+    _, _, model = run(joiner_export("Master Outer Join").read(tmp_path), "OUT", JOIN_TABLES)
+    assert (
+        "    from sq_details as detail\n"
+        "    left join sq_masters as master\n"
+        "        on master.k = detail.k"
+    ) in model.sql
+
+
+def test_constant_default_lets_null_keys_join(tmp_path):
+    """The PowerCenter docs' way to join NULL keys: a default value on the key ports."""
+    rows, _, _ = run(joiner_export(key_default="0").read(tmp_path), "OUT", JOIN_TABLES)
+    assert set(rows) == {("m1", "d1"), ("m null", "d null")}
+
+
+def test_case_insensitive_join_and_several_conditions(tmp_path):
+    x = joiner_export(condition="M_LABEL = LABEL AND M_K = K", attributes={"Case Sensitive String Comparison": "NO"})
+    tables = {
+        "masters": "select * from (values (1, 'Ann'), (2, 'Bob')) t(k, label)",
+        "details": "select * from (values (1, 'ANN'), (9, 'bob')) t(k, label)",
+    }
+    rows, _, model = run(x.read(tmp_path), "OUT", tables)
+    assert rows == [("Ann", "ANN")]  # Bob/bob differs on the second condition
+    assert "on lower(master.label) = lower(detail.label)\n        and master.k = detail.k" in model.sql
+
+
+@pytest.mark.parametrize(
+    "condition, message",
+    [
+        ("M_K > K", "must be port = port"),
+        ("M_K = K OR M_LABEL = LABEL", "must be port = port"),
+        ("M_K = M_LABEL", "compares two master ports"),
+        ("M_K = NOPE", "unknown port NOPE"),
+    ],
+)
+def test_unsupported_join_conditions(tmp_path, condition, message):
+    repo = joiner_export(condition=condition).read(tmp_path)
+    with pytest.raises(Unsupported, match=message):
+        generate_model(repo, repo.mappings[0], "OUT", PLAIN)
+
+
 # ------------------------------------------------------------ input defaults
 
 
@@ -385,14 +476,25 @@ def test_sample_models_run_on_seeds(sample_repo, seeded):
         ("m_FL_JS_STAGING_FULL", "STG_CUSTOMERS"),
         ("m_FL_JS_STAGING_FULL", "STG_ORDER_ITEMS"),
         ("m_FL_JS_STAGING_FULL", "STG_PRODUCTS"),
-        ("m_FL_JS_MARTS_CORE", "PRODUCTS"),  # reads the STG_PRODUCTS table built just above
+        ("m_FL_JS_STAGING_FULL", "STG_SUPPLIES"),  # Normal join to products on SKU
+        ("m_FL_JS_MARTS_CORE", "PRODUCTS"),  # reads the STG_* tables built just above
+        ("m_FL_JS_MARTS_CORE", "SUPPLIES"),
     ]:
         model = generate_model(sample_repo, sample_repo.mapping(mapping), target, PLAIN)
         con.execute(f"create table {model.name} as {model.sql}")
         counts[model.name] = con.sql(f"select count(*) from {model.name}").fetchall()[0][0]
         warnings[model.name] = [str(w) for w in model.warnings]
 
-    assert counts == {"stg_customers": 935, "stg_order_items": 90900, "stg_products": 10, "products": 10}
+    raw_supplies = con.sql("select count(*) from raw_supplies").fetchall()[0][0]
+    assert raw_supplies == 65
+    assert counts == {
+        "stg_customers": 935,
+        "stg_order_items": 90900,
+        "stg_products": 10,
+        "stg_supplies": 65,  # every supply's SKU is a product, so the join drops nothing (analysis §3.5)
+        "products": 10,
+        "supplies": 65,
+    }
     assert warnings == {
         "stg_customers": [],
         "stg_order_items": [
@@ -400,8 +502,12 @@ def test_sample_models_run_on_seeds(sample_repo, seeded):
             "(input default ERROR); PowerCenter logs them as errors"
         ],
         "stg_products": [],
+        "stg_supplies": [],
         "products": [],
+        "supplies": [],
     }
     # The XML wires dollars into PRODUCT_PRICE_CENTS and cents into PRODUCT_PRICE; kept literally.
     price = con.sql("select product_price, product_price_cents, is_food_item from stg_products where product_id = 'JAF-001'")
     assert price.fetchall() == [(1100, 11, 1)]
+    # end to end, the IS_PERISHABLE trap: 'True'/'False' compared with 'Y'/'1'
+    assert con.sql("select sum(is_perishable) from stg_supplies").fetchall() == [(0,)]

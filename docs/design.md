@@ -18,7 +18,7 @@ Each model is a `WITH` chain in topological order. Each CTE is named after its i
 | Source Qualifier | `select <ports> from {{ source/ref }}`, plus `distinct` for Select Distinct. Like PowerCenter's generated query, it selects only the ports wired onward, which matters for `distinct` |
 | Expression | passthroughs plus output expressions. Variable ports are inlined in declaration order (see §3) |
 | Filter | `where <cond>` |
-| Joiner | Normal → `detail join master`, Master Outer → `detail left join master`, Detail Outer → `master left join detail`, Full → `full join` |
+| Joiner | Normal → `detail join master`, Master Outer → `detail left join master`, Detail Outer → `master left join detail`, Full → `full join`. Conditions are `port = port`, ANDed. NULL keys never match, as in PowerCenter. A constant default on a key port becomes `coalesce`; `Case Sensitive String Comparison = NO` adds `lower()` to string keys |
 | Aggregator | `group by` on group-by ports |
 | Router | one CTE per *connected* output group. The condition comes from the `GROUP` element's `EXPRESSION` (whitespace stripped), not from the ports: `where <group cond>`. Each output port maps to an input port through `REF_FIELD` (`LOCATION_ID1` → `LOCATION_ID`), so the CTE selects `LOCATION_ID AS LOCATION_ID1`, and so on. A DEFAULT group gets `where not (c1) and not (c2) …`, with NULL conditions counted as false, i.e. `coalesce(c, false)`. Unconnected groups drop their rows |
 | Union | `union all`, input groups mapped to output ports via `FIELDDEPENDENCY` |

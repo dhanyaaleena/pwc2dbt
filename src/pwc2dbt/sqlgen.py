@@ -1,6 +1,6 @@
 """Generate one dbt model (a CTE chain) per target instance (design §2).
 
-Supported so far: Source Qualifier, Expression, and the final select into the target.
+Supported so far: Source Qualifier, Expression, Joiner, and the final select into the target.
 Any other transformation on the way to the target raises Unsupported; the caller stubs
 the model (design §5).
 
@@ -17,9 +17,9 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from pwc2dbt.checks import Finding
-from pwc2dbt.expr import Call, Literal, Node, parse
+from pwc2dbt.expr import Binary, Call, Literal, Node, Ref, dump, parse
 from pwc2dbt.expr import Unsupported as Unsupported  # re-exported for callers
-from pwc2dbt.ir import Column, Connector, Instance, Mapping, Parameter, Repository, Table
+from pwc2dbt.ir import Column, Connector, Instance, Mapping, Parameter, Port, Repository, Table
 from pwc2dbt.sqlexpr import dbt_var, ident, quote, to_sql
 
 # ---------------------------------------------------------------- public API
@@ -110,6 +110,8 @@ class _ModelBuilder:
                 ctes.append((name, self._source_qualifier(i)))
             elif i.transformation_type == "Expression":
                 ctes.append((name, self._expression(i)))
+            elif i.transformation_type == "Joiner":
+                ctes.append((name, self._joiner(i)))
             else:
                 raise Unsupported(f"{i.transformation_type} transformation {name} is not supported yet")
 
@@ -249,6 +251,75 @@ class _ModelBuilder:
             columns.append(_alias(sql, p.name))
         return _select(columns, ident(up), where=filters)
 
+    # ------------------------------------------------------------ joiner
+
+    # Join type -> (left side, SQL join, right side). PowerCenter's "outer" names the side that
+    # loses its unmatched rows: Master Outer keeps every detail row (detail left join master).
+    _JOINS = {
+        "Normal Join": ("detail", "join", "master"),
+        "Master Outer Join": ("detail", "left join", "master"),
+        "Detail Outer Join": ("master", "left join", "detail"),
+        "Full Outer Join": ("detail", "full join", "master"),
+    }
+
+    def _joiner(self, inst: Instance) -> str:
+        t = self.m.transformation_of(inst.name)
+        join_type = t.attributes.get("Join Type", "Normal Join")
+        if join_type not in self._JOINS:
+            raise Unsupported(f"{inst.name}: join type {join_type!r}")
+
+        # Each side reads from one upstream instance, aliased master / detail (so a self-join works too).
+        wired = {c.to_port.upper(): c for c in self.incoming[inst.name]}
+        ports = {p.name.upper(): p for p in t.ports}
+        sides: dict[str, set[str]] = {"master": set(), "detail": set()}
+        for c in self.incoming[inst.name]:
+            sides[_side(ports[c.to_port.upper()])].add(c.from_instance)
+        for side, ups in sides.items():
+            if len(ups) != 1:
+                raise Unsupported(f"{inst.name}: the {side} side must come from exactly one instance, got {sorted(ups)}")
+        upstream = {side: ups.pop() for side, ups in sides.items()}
+
+        values: dict[str, str] = {}
+        for p in t.ports:
+            if not p.is_input:
+                continue
+            c = wired.get(p.name.upper())
+            value = f"{_side(p)}.{ident(c.from_port)}" if c else "null"
+            default = _parse_default(p.default_value)
+            if isinstance(default, Call) and default.name in ("ERROR", "ABORT"):
+                raise Unsupported(f"{default.name} default on joiner port {inst.name}.{p.name}")
+            if default is not None:  # a constant: lets NULL keys join, as the PowerCenter docs suggest
+                value = f"coalesce({value}, {self._sql(inst, default, _no_refs(inst, p.name))})"
+            values[p.name.upper()] = value
+
+        # Condition: one or more `master_port = detail_port`, ANDed. NULL keys never match, as in SQL.
+        text = t.attributes.get("Join Condition", "").strip()
+        if not text:
+            raise Unsupported(f"{inst.name} has no join condition")
+        lower = t.attributes.get("Case Sensitive String Comparison", "YES") == "NO"
+        on = []
+        for a, b in _equalities(parse(text), inst.name):
+            pa, pb = ports.get(a.upper()), ports.get(b.upper())
+            if pa is None or pb is None:
+                raise Unsupported(f"{inst.name}: join condition refers to unknown port {a if pa is None else b}")
+            if _side(pa) == _side(pb):
+                raise Unsupported(f"{inst.name}: join condition compares two {_side(pa)} ports ({a}, {b})")
+            master, detail = (pa, pb) if pa.is_master else (pb, pa)
+            lhs, rhs = values[master.name.upper()], values[detail.name.upper()]
+            if lower and master.datatype == "string":
+                lhs, rhs = f"lower({lhs})", f"lower({rhs})"
+            on.append(f"{lhs} = {rhs}")
+
+        left, join, right = self._JOINS[join_type]
+        source = (
+            f"{ident(upstream[left])} as {left}\n"
+            f"    {join} {ident(upstream[right])} as {right}\n"
+            f"        on " + "\n        and ".join(on)
+        )
+        needed = self._needed_outputs(inst)
+        columns = [_alias(values[p.name.upper()], p.name) for p in t.ports if p.is_output and p.name.upper() in needed]
+        return _select(columns, source)
+
     def _sql(self, inst: Instance, node: Node, ref: Callable[[str], str]) -> str:
         found: list[str] = []
         sql = to_sql(node, ref=ref, param=self._param, warnings=found)
@@ -310,6 +381,20 @@ def _parse_default(text: str | None) -> Node | None:
         return None
     node = parse(text)
     return None if isinstance(node, Literal) and node.kind == "null" else node
+
+
+def _side(p: Port) -> str:
+    return "master" if p.is_master else "detail"
+
+
+def _equalities(node: Node, where: str) -> list[tuple[str, str]]:
+    """`a = b AND c = d ...` as port-name pairs; anything else is unsupported."""
+    match node:
+        case Binary(op="AND", left=lhs, right=rhs):
+            return _equalities(lhs, where) + _equalities(rhs, where)
+        case Binary(op="=", left=Ref(name=a), right=Ref(name=b)):
+            return [(a, b)]
+    raise Unsupported(f"{where}: join condition must be port = port, ANDed; got {dump(node)}")
 
 
 def _no_refs(inst: Instance, port: str) -> Callable[[str], str]:
