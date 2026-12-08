@@ -14,9 +14,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from pwc2dbt.expr import Binary, Call, Node, Ref, Unary, parse
-from pwc2dbt.expr import Unsupported
-from pwc2dbt.ir import Mapping, Transformation
+from pwc2dbt.expr import Binary, Call, Node, Ref, Unsupported, children, parse
+from pwc2dbt.ir import Mapping, Port, Transformation
 
 
 @dataclass(frozen=True)
@@ -45,21 +44,15 @@ def _outer_join_direction(m: Mapping) -> list[Finding]:
         if inst.kind != "transformation":
             continue
         t = m.transformation_of(name)
-        handled: dict[str, set[str]] = {}  # port -> how its NULLs are handled
-        for node in _expressions(t):
-            for port in _isnull_refs(node):
-                if _input_port(t, port):
-                    handled.setdefault(_input_port(t, port).name, set()).add(f"ISNULL({port})")
-        for p in t.ports:
-            if p.is_input and p.default_value and p.default_value.strip().upper() not in ("", "NULL") and not p.default_value.strip().upper().startswith(("ERROR", "ABORT")):
-                handled.setdefault(p.name, set()).add(f"default {p.default_value.strip()}")
-
-        by_joiner: dict[str, list[str]] = {}
-        for port in handled:
+        by_joiner: dict[tuple[str, str], list[str]] = {}
+        for port in _null_handled_ports(t):
             hit = _preserved_origin(m, name, port)
-            if hit:
-                joiner, side, joiner_port = hit
-                by_joiner.setdefault((joiner, side), []).append(port if port.upper() == joiner_port.upper() else f"{port} (from {joiner_port})")
+            if hit is None:
+                continue
+            joiner, side, joiner_port = hit
+            if port.upper() != joiner_port.upper():
+                port = f"{port} (from {joiner_port})"
+            by_joiner.setdefault((joiner, side), []).append(port)
         for (joiner, side), ports in by_joiner.items():
             join_type = m.transformation_of(joiner).attributes.get("Join Type")
             other = "master" if side == "detail" else "detail"
@@ -75,11 +68,31 @@ def _outer_join_direction(m: Mapping) -> list[Finding]:
     return findings
 
 
-def _preserved_origin(m: Mapping, instance: str, port: str, depth: int = 0) -> tuple[str, str, str] | None:
+def _null_handled_ports(t: Transformation) -> list[str]:
+    """Input ports whose NULLs `t` handles: read by ISNULL(), or given a constant default."""
+    ports = []
+    for node in _expressions(t):
+        for name in _isnull_refs(node):
+            p = _input_port(t, name)
+            if p is not None and p.name not in ports:
+                ports.append(p.name)
+    for p in t.ports:
+        if p.is_input and _constant_default(p) and p.name not in ports:
+            ports.append(p.name)
+    return ports
+
+
+def _constant_default(p: Port) -> bool:
+    """Whether the port's default value is a constant, not NULL / ERROR() / ABORT()."""
+    value = (p.default_value or "").strip().upper()
+    if value in ("", "NULL"):
+        return False
+    return not value.startswith(("ERROR", "ABORT"))
+
+
+def _preserved_origin(m: Mapping, instance: str, port: str) -> tuple[str, str, str] | None:
     """Follow input port `instance.port` upstream through pass-throughs. If it comes from the kept side
     of an outer join: (joiner, side, joiner port)."""
-    if depth > 100:
-        return None
     wire = next((c for c in m.connectors if c.to_instance == instance and c.to_port.upper() == port.upper()), None)
     if wire is None or m.instances[wire.from_instance].kind != "transformation":
         return None
@@ -94,18 +107,18 @@ def _preserved_origin(m: Mapping, instance: str, port: str, depth: int = 0) -> t
         if _PRESERVED.get(t.attributes.get("Join Type", "")) == side:
             return up, side, q
         # a normal join, or the side that can be missing: the value passes through, look further up
-        return _preserved_origin(m, up, q, depth + 1)
+        return _preserved_origin(m, up, q)
     if kind in ("Sorter", "Filter") or (kind == "Expression" and p.is_input):
-        return _preserved_origin(m, up, q, depth + 1)
+        return _preserved_origin(m, up, q)
     if kind == "Expression" and p.expression:  # an output that just copies an input port
         try:
             node = parse(p.expression)
         except Unsupported:
             return None
         if isinstance(node, Ref) and _input_port(t, node.name):
-            return _preserved_origin(m, up, node.name, depth + 1)
+            return _preserved_origin(m, up, node.name)
     if kind == "Router" and p.ref_field:
-        return _preserved_origin(m, up, p.ref_field, depth + 1)
+        return _preserved_origin(m, up, p.ref_field)
     return None
 
 
@@ -113,7 +126,7 @@ def _isnull_refs(node: Node) -> list[str]:
     found = []
     if isinstance(node, Call) and node.name == "ISNULL" and len(node.args) == 1 and isinstance(node.args[0], Ref):
         found.append(node.args[0].name)
-    for c in _children(node):
+    for c in children(node):
         found += _isnull_refs(c)
     return found
 
@@ -163,29 +176,31 @@ def _overwritten_variables(m: Mapping) -> list[Finding]:
                 elif copies.get(b.upper(), "").upper() == a.upper():
                     compared.append((b, a))
             if compared:
-                pairs = ", ".join(f"{var} with {port}" for var, port in compared)
-                names = ", ".join(var for var, _ in compared)
-                one = len(compared) == 1
-                findings.append(
-                    Finding(
-                        m.name,
-                        name,
-                        f"{v.name} compares {pairs}, but {'it was' if one else 'each was'} set to that port "
-                        "earlier on the same row (variables are evaluated in port order), so "
-                        f"{'the comparison is' if one else 'the comparisons are'} always true, or NULL for a NULL port. To compare with the "
-                        f"previous row, {v.name} has to come before {names}.",
-                    )
-                )
+                findings.append(Finding(m.name, name, _overwritten_message(v.name, compared)))
             if isinstance(node, Ref) and _input_port(t, node.name):
                 copies[v.name.upper()] = node.name
     return findings
+
+
+def _overwritten_message(variable: str, compared: list[tuple[str, str]]) -> str:
+    pairs = ", ".join(f"{var} with {port}" for var, port in compared)
+    names = ", ".join(var for var, _ in compared)
+    if len(compared) == 1:
+        was, comparison = "it was", "the comparison is"
+    else:
+        was, comparison = "each was", "the comparisons are"
+    return (
+        f"{variable} compares {pairs}, but {was} set to that port earlier on the same row (variables are "
+        f"evaluated in port order), so {comparison} always true, or NULL for a NULL port. To compare with the "
+        f"previous row, {variable} has to come before {names}."
+    )
 
 
 def _comparisons(node: Node) -> list[tuple[str, str]]:
     found = []
     if isinstance(node, Binary) and node.op in ("=", "<>") and isinstance(node.left, Ref) and isinstance(node.right, Ref):
         found.append((node.left.name, node.right.name))
-    for c in _children(node):
+    for c in children(node):
         found += _comparisons(c)
     return found
 
@@ -216,14 +231,3 @@ def _port(t: Transformation, name: str):
 def _input_port(t: Transformation, name: str):
     p = _port(t, name)
     return p if p is not None and p.is_input else None
-
-
-def _children(node: Node) -> tuple[Node, ...]:
-    match node:
-        case Call(args=args):
-            return args
-        case Unary(operand=x):
-            return (x,)
-        case Binary(left=a, right=b):
-            return (a, b)
-    return ()

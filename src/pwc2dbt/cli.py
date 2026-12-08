@@ -7,8 +7,7 @@ import sys
 from pathlib import Path
 
 from pwc2dbt import __version__
-
-from pwc2dbt.convert import EXIT_BAD_INPUT, EXIT_OK, EXIT_STUBBED  # noqa: F401  (design §5)
+from pwc2dbt.convert import EXIT_BAD_INPUT, convert
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -23,17 +22,11 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
-
-    if args.command == "convert":
-        if not args.xml.is_file():
-            print(f"error: {args.xml} not found", file=sys.stderr)
-            return EXIT_BAD_INPUT
-        from pwc2dbt.convert import convert
-
-        return convert(args.xml, args.out)
-
-    return EXIT_BAD_INPUT  # unreachable: argparse enforces a subcommand
+    args = build_parser().parse_args(argv)  # `convert` is the only subcommand
+    if not args.xml.is_file():
+        print(f"error: {args.xml} not found", file=sys.stderr)
+        return EXIT_BAD_INPUT
+    return convert(args.xml, args.out)
 
 
 if __name__ == "__main__":

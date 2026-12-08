@@ -90,10 +90,8 @@ def test_aggregator_and_sorter_flags(sample_repo):
 
 def test_instances(sample_repo):
     staging = sample_repo.mapping(STAGING)
-    sq = staging.instances["SQ_RAW_ORDERS"]
-    assert (sq.kind, sq.associated_source) == ("transformation", "RAW_ORDERS")
+    assert staging.instances["SQ_RAW_ORDERS"].kind == "transformation"
     assert staging.instances["RAW_ORDERS"].dbd == "XEPDB1_Oracle_32_RAW"
-    assert staging.instances["STG_ORDERS"].attributes["Pre SQL"] == "TRUNCATE TABLE STG.STG_ORDERS"
     # same source read twice -> two instances of one definition
     assert staging.instances["RAW_PRODUCTS1"].ref_name == "RAW_PRODUCTS"
     # target instance name differs from its definition
@@ -129,7 +127,7 @@ MINI = """\
     <TRANSFORMATION NAME="SQ_SRC" TYPE="Source Qualifier">
       <TRANSFORMFIELD NAME="ID" PORTTYPE="INPUT/OUTPUT" DATATYPE="string" PRECISION="10" SCALE="0"/>
     </TRANSFORMATION>
-    <INSTANCE NAME="SRC" TYPE="SOURCE" TRANSFORMATION_NAME="SRC" TRANSFORMATION_TYPE="Source Definition"/>
+    <INSTANCE NAME="SRC" TYPE="SOURCE" TRANSFORMATION_NAME="SRC" DBDNAME="D" TRANSFORMATION_TYPE="Source Definition"/>
     <INSTANCE NAME="SQ_SRC" TYPE="TRANSFORMATION" TRANSFORMATION_NAME="SQ_SRC" TRANSFORMATION_TYPE="Source Qualifier">
       <ASSOCIATED_SOURCE_INSTANCE NAME="SRC"/>
     </INSTANCE>
@@ -189,12 +187,6 @@ def test_same_source_name_in_two_dbds(tmp_path):
     crm, erp = (repo.source_for(m.instances[n]) for n in ("CUSTOMERS", "CUSTOMERS1"))
     assert (crm.owner, crm.columns[0].name) == ("CRM", "CRM_ID")
     assert (erp.owner, erp.columns[0].name) == ("ERP", "ERP_ID")
-
-
-def test_source_name_without_dbd_must_be_unambiguous(tmp_path):
-    no_dbd = TWO_DBDS.replace(' DBDNAME="ERP_DB" TRANSFORMATION_TYPE', " TRANSFORMATION_TYPE")
-    with pytest.raises(ReaderError, match=r"CUSTOMERS1 .*\(no DBDNAME"):
-        read_export(_write(tmp_path, no_dbd))
 
 
 def test_duplicate_source_in_same_dbd_raises(tmp_path):

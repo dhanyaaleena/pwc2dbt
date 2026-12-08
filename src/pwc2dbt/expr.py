@@ -88,6 +88,18 @@ class Binary(Node):
     right: Node
 
 
+def children(node: Node) -> tuple[Node, ...]:
+    """The nodes directly under `node`, for walking the tree."""
+    match node:
+        case Call(args=args):
+            return args
+        case Unary(operand=x):
+            return (x,)
+        case Binary(left=a, right=b):
+            return (a, b)
+    return ()
+
+
 # ---------------------------------------------------------------- tokenizer
 
 

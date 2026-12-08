@@ -18,10 +18,9 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from pwc2dbt.checks import Finding
-from pwc2dbt.expr import Binary, Call, Literal, Node, Ref, Unary, dump, parse
-from pwc2dbt.expr import Unsupported as Unsupported  # re-exported for callers
+from pwc2dbt.expr import Binary, Call, Literal, Node, Ref, Unary, Unsupported, children, dump, parse
 from pwc2dbt.ir import Column, Connector, Instance, Mapping, Parameter, Port, Repository, Table, Transformation
-from pwc2dbt.sqlexpr import _AGGREGATES, dbt_var, ident, quote, to_sql
+from pwc2dbt.sqlexpr import _AGGREGATES, _NUMERIC_TYPES, dbt_var, ident, quote, to_sql
 
 # ---------------------------------------------------------------- public API
 
@@ -98,17 +97,8 @@ class _ModelBuilder:
         inst = self.m.instances.get(target)
         if inst is None or inst.kind != "target":
             raise ValueError(f"{self.m.name}: {target} is not a target instance")
-        self.members = self._ancestors(target) | {target}
-        # Sorters read by a counter (design §3) number their rows in sort order.
-        self.sequenced: set[str] = set()
-        for name in self.members:
-            i = self.m.instances[name]
-            if i.transformation_type == "Expression" and any(
-                _counter_condition(v) for v in self.m.transformation_of(name).ports if v.is_variable
-            ):
-                ups = {c.from_instance for c in self.incoming[name]}
-                if len(ups) == 1 and self.m.instances[next(iter(ups))].transformation_type == "Sorter":
-                    self.sequenced |= ups
+        self.members = self.m.upstream(target) | {target}
+        self.counter_sorter = self._counter_sorters()
 
         ctes: list[tuple[str, str]] = []
         for name in self._topological(self.members):
@@ -142,15 +132,22 @@ class _ModelBuilder:
 
     # ------------------------------------------------------------ graph
 
-    def _ancestors(self, name: str) -> set[str]:
-        seen: set[str] = set()
-        stack = [name]
-        while stack:
-            for c in self.incoming[stack.pop()]:
-                if c.from_instance not in seen:
-                    seen.add(c.from_instance)
-                    stack.append(c.from_instance)
-        return seen
+    def _counter_sorters(self) -> dict[str, str]:
+        """Expressions with a counter (design §3) that read from one Sorter: {expression: sorter}.
+        That sorter numbers its rows in sort order, for the counter to count in."""
+        found = {}
+        for name in self.members:
+            if self.m.instances[name].transformation_type != "Expression":
+                continue
+            if not any(_counter_condition(v) for v in self.m.transformation_of(name).ports if v.is_variable):
+                continue
+            ups = {c.from_instance for c in self.incoming[name]}
+            if len(ups) != 1:
+                continue
+            up = ups.pop()
+            if self.m.instances[up].transformation_type == "Sorter":
+                found[name] = up
+        return found
 
     def _topological(self, members: set[str]) -> list[str]:
         graph = {
@@ -162,14 +159,6 @@ class _ModelBuilder:
             return list(graphlib.TopologicalSorter(graph).static_order())
         except graphlib.CycleError as exc:
             raise ValueError(f"{self.m.name}: instances form a cycle: {exc.args[1]}") from exc
-
-    def _single_upstream(self, inst: Instance) -> str:
-        ups = {c.from_instance for c in self.incoming[inst.name]}
-        if not ups:
-            raise Unsupported(f"{inst.name} has no connected inputs")
-        if len(ups) > 1:
-            raise Unsupported(f"{inst.name} reads from several instances: {sorted(ups)}")
-        return ups.pop()
 
     def _cte_for(self, instance: str, port: str) -> str:
         """The CTE holding an output port: the instance's, or for a router its group's."""
@@ -186,9 +175,7 @@ class _ModelBuilder:
             raise Unsupported(f"{inst.name} reads from several instances: {sorted(ctes)}")
         return ctes.pop()
 
-    def _inputs(
-        self, inst: Instance, t: Transformation, up: str, connectors: list[Connector], *, warn: bool = True
-    ) -> tuple[dict[str, str], list[str]]:
+    def _inputs(self, inst: Instance, t: Transformation, up: str, connectors: list[Connector]) -> tuple[dict[str, str], list[str]]:
         """Input port values read from CTE `up`, with input-side defaults applied
         (design §2, "Port default values"). Returns {PORT: sql} and the where-filters."""
         wired = {c.to_port.upper(): c.from_port for c in connectors}
@@ -201,8 +188,7 @@ class _ModelBuilder:
             default = _parse_default(p.default_value)
             if isinstance(default, Call) and default.name == "ERROR":
                 filters.append(f"{value} is not null")
-                if warn:
-                    self._warn(inst, f"rows with a NULL {p.name} are skipped (input default ERROR); PowerCenter logs them as errors")
+                self._warn(inst, f"rows with a NULL {p.name} are skipped (input default ERROR); PowerCenter logs them as errors")
             elif isinstance(default, Call) and default.name == "ABORT":
                 raise Unsupported(f"ABORT default on {inst.name}.{p.name}")
             elif default is not None:
@@ -210,13 +196,23 @@ class _ModelBuilder:
             inputs[p.name.upper()] = value
         return inputs, filters
 
+    def _input_ref(self, inst: Instance, inputs: dict[str, str]) -> Callable[[str], str]:
+        """Renders a port reference in a condition or aggregate: it must be an input port."""
+
+        def ref(name: str) -> str:
+            if name.upper() not in inputs:
+                raise Unsupported(f"{inst.name}: an expression refers to {name}, which is not an input port")
+            return inputs[name.upper()]
+
+        return ref
+
     def _needed_outputs(self, inst: Instance) -> set[str]:
         """Output ports wired into this model. Unwired outputs are left out of the SQL."""
         return {c.from_port.upper() for c in self.outgoing[inst.name] if c.to_instance in self.members}
 
     def _warn(self, inst: Instance, message: str) -> None:
         finding = Finding(self.m.name, inst.name, message)
-        if finding not in self.warnings:  # an expression can be rendered twice (counter groups)
+        if finding not in self.warnings:  # counters read the inputs and variables twice
             self.warnings.append(finding)
 
     # ------------------------------------------------------------ source qualifier
@@ -230,7 +226,10 @@ class _ModelBuilder:
             if t.attributes.get(attr, "").strip():
                 self._warn(inst, f"{attr} is ignored")
 
-        up = self._single_upstream(inst)
+        ups = {c.from_instance for c in self.incoming[inst.name]}
+        if len(ups) != 1:
+            raise Unsupported(f"{inst.name} reads from {len(ups)} instances, expected one source: {sorted(ups)}")
+        up = ups.pop()
         src = self.m.instances[up]
         if src.kind != "source":
             raise Unsupported(f"{inst.name} reads from {up}, which is not a source")
@@ -243,7 +242,7 @@ class _ModelBuilder:
         if not columns:
             raise Unsupported(f"{inst.name} has no ports wired onward")
 
-        distinct = " distinct" if t.attributes.get("Select Distinct") == "YES" else ""
+        distinct = t.attributes.get("Select Distinct") == "YES"
         return _select(columns, self.resolver.relation(table), distinct=distinct)
 
     # ------------------------------------------------------------ expression
@@ -258,27 +257,18 @@ class _ModelBuilder:
         # Counters `v = IIF(c, v + 1, 1)` right after a Sorter (design §3): a CTE in front numbers
         # the groups (a new group wherever c isn't TRUE), then v = row_number() within its group.
         counters: dict[str, str] = {}
-        if self._upstream_instance(inst) in self.sequenced:
-            groups = []
-            for j, v in enumerate(variables):
-                condition = _counter_condition(v)
-                if condition is None:
-                    continue
-                try:
-                    c = self._sql(inst, condition, self._variables(inst, variables, inputs, strict=True).bind(j))
-                except _PreviousRow:  # c itself reads the previous row: not this pattern
-                    continue
-                grp = f"pwc2dbt_grp_{v.name.lower()}"
-                groups.append(f"sum(case when {c} then 0 else 1 end) over (order by {up}.{_SEQ} {_UPTO_HERE}) as {grp}")
-                counters[v.name.upper()] = grp
+        if inst.name in self.counter_sorter:
+            groups = self._counter_groups(inst, variables, up, inputs)
             if groups:
                 name = f"{inst.name}__groups"
-                ctes.append((name, _select([f"{up}.*", *groups], up, where=filters)))
+                columns = [f"{up}.*"] + [f"{sql} as {_counter_column(v)}" for v, sql in groups.items()]
+                ctes.append((name, _select(columns, up, where=filters)))
                 up, filters = ident(name), []
-                inputs, _ = self._inputs(inst, t, up, self.incoming[inst.name], warn=False)
-                counters = {k: f"row_number() over (partition by {up}.{g} order by {up}.{_SEQ})" for k, g in counters.items()}
+                inputs, _ = self._inputs(inst, t, up, self.incoming[inst.name])
+                for v in groups:
+                    counters[v] = f"row_number() over (partition by {up}.{_counter_column(v)} order by {up}.{_SEQ})"
 
-        resolve = self._variables(inst, variables, inputs, fixed=counters)
+        resolve = _Variables(self, inst, variables, inputs, counters, strict=False)
         needed = self._needed_outputs(inst)
         columns = []
         for p in t.ports:
@@ -294,14 +284,21 @@ class _ModelBuilder:
         ctes.append((inst.name, _select(columns, up, where=filters)))
         return ctes
 
-    def _variables(
-        self, inst: Instance, variables: list[Port], inputs: dict[str, str], *, fixed: dict[str, str] | None = None, strict: bool = False
-    ) -> _Variables:
-        return _Variables(self, inst, variables, inputs, dict(fixed or {}), strict)
-
-    def _upstream_instance(self, inst: Instance) -> str | None:
-        ups = {c.from_instance for c in self.incoming[inst.name]}
-        return ups.pop() if len(ups) == 1 else None
+    def _counter_groups(self, inst: Instance, variables: list[Port], up: str, inputs: dict[str, str]) -> dict[str, str]:
+        """{VARIABLE: group number} for each counter `v = IIF(c, v + 1, 1)`: a running count, in the
+        sorter's row order, of the rows where c isn't TRUE. A c that reads the previous row is skipped."""
+        groups = {}
+        for j, v in enumerate(variables):
+            condition = _counter_condition(v)
+            if condition is None:
+                continue
+            current_row = _Variables(self, inst, variables, inputs, {}, strict=True)
+            try:
+                c = self._sql(inst, condition, current_row.bind(j))
+            except _PreviousRow:
+                continue
+            groups[v.name.upper()] = f"sum(case when {c} then 0 else 1 end) over (order by {up}.{_SEQ} {_UPTO_HERE})"
+        return groups
 
     # ------------------------------------------------------------ filter
 
@@ -311,16 +308,10 @@ class _ModelBuilder:
         t = self.m.transformation_of(inst.name)
         up = self._from(inst, self.incoming[inst.name])
         inputs, filters = self._inputs(inst, t, up, self.incoming[inst.name])
-
-        def ref(name: str) -> str:
-            if name.upper() not in inputs:
-                raise Unsupported(f"{inst.name}: filter condition refers to {name}, which is not an input port")
-            return inputs[name.upper()]
-
         text = t.attributes.get("Filter Condition", "").strip()
         if text:
             node = parse(text)
-            condition = self._sql(inst, node, ref)
+            condition = self._sql(inst, node, self._input_ref(inst, inputs))
             if _is_numeric(node, t):
                 condition = f"{condition} <> 0"
             filters = filters + [condition]
@@ -345,17 +336,36 @@ class _ModelBuilder:
         if join_type not in self._JOINS:
             raise Unsupported(f"{inst.name}: join type {join_type!r}")
 
-        # Each side reads from one upstream instance, aliased master / detail (so a self-join works too).
-        wired = {c.to_port.upper(): c for c in self.incoming[inst.name]}
+        upstream = self._join_sides(inst, t)
+        values = self._join_inputs(inst, t)
+        on = self._join_condition(inst, t, values)
+        left, join, right = self._JOINS[join_type]
+        source = (
+            f"{upstream[left]} as {left}\n"
+            f"    {join} {upstream[right]} as {right}\n"
+            f"        on " + "\n        and ".join(on)
+        )
+        needed = self._needed_outputs(inst)
+        columns = [_alias(values[p.name.upper()], p.name) for p in t.ports if p.is_output and p.name.upper() in needed]
+        return _select(columns, source)
+
+    def _join_sides(self, inst: Instance, t: Transformation) -> dict[str, str]:
+        """{"master": cte, "detail": cte}. Each side reads from one upstream instance, aliased master /
+        detail in the SQL (so a self-join works too)."""
         ports = {p.name.upper(): p for p in t.ports}
         sides: dict[str, set[str]] = {"master": set(), "detail": set()}
         for c in self.incoming[inst.name]:
             sides[_side(ports[c.to_port.upper()])].add(self._cte_for(c.from_instance, c.from_port))
+        upstream = {}
         for side, ups in sides.items():
             if len(ups) != 1:
                 raise Unsupported(f"{inst.name}: the {side} side must come from exactly one instance, got {sorted(ups)}")
-        upstream = {side: ups.pop() for side, ups in sides.items()}
+            upstream[side] = ups.pop()
+        return upstream
 
+    def _join_inputs(self, inst: Instance, t: Transformation) -> dict[str, str]:
+        """{PORT: sql} for the joiner's input ports, read as master.x / detail.x."""
+        wired = {c.to_port.upper(): c for c in self.incoming[inst.name]}
         values: dict[str, str] = {}
         for p in t.ports:
             if not p.is_input:
@@ -368,8 +378,11 @@ class _ModelBuilder:
             if default is not None:  # a constant: lets NULL keys join, as the PowerCenter docs suggest
                 value = f"coalesce({value}, {self._sql(inst, default, _no_refs(inst, p.name))})"
             values[p.name.upper()] = value
+        return values
 
-        # Condition: one or more `master_port = detail_port`, ANDed. NULL keys never match, as in SQL.
+    def _join_condition(self, inst: Instance, t: Transformation, values: dict[str, str]) -> list[str]:
+        """The ON clause: one or more `master_port = detail_port`, ANDed. NULL keys never match, as in SQL."""
+        ports = {p.name.upper(): p for p in t.ports}
         text = t.attributes.get("Join Condition", "").strip()
         if not text:
             raise Unsupported(f"{inst.name} has no join condition")
@@ -386,16 +399,7 @@ class _ModelBuilder:
             if lower and master.datatype == "string":
                 lhs, rhs = f"lower({lhs})", f"lower({rhs})"
             on.append(f"{lhs} = {rhs}")
-
-        left, join, right = self._JOINS[join_type]
-        source = (
-            f"{upstream[left]} as {left}\n"
-            f"    {join} {upstream[right]} as {right}\n"
-            f"        on " + "\n        and ".join(on)
-        )
-        needed = self._needed_outputs(inst)
-        columns = [_alias(values[p.name.upper()], p.name) for p in t.ports if p.is_output and p.name.upper() in needed]
-        return _select(columns, source)
+        return on
 
     # ------------------------------------------------------------ sorter
 
@@ -412,11 +416,11 @@ class _ModelBuilder:
             for p in t.ports
             if p.is_output and (distinct or p.name.upper() in needed)
         ]
-        if inst.name in self.sequenced:  # a counter downstream needs the row order
+        if inst.name in self.counter_sorter.values():  # a counter downstream needs the row order
             if distinct:
                 raise Unsupported(f"a counter after the distinct sorter {inst.name}")
             columns.append(f"row_number() over (order by {', '.join(self._sort_keys(inst, t, inputs))}) as {_SEQ}")
-        return _select(columns, up, where=filters, distinct=" distinct" if distinct else "")
+        return _select(columns, up, where=filters, distinct=distinct)
 
     def _sort_keys(self, inst: Instance, t: Transformation, inputs: dict[str, str]) -> list[str]:
         """ORDER BY items for the sorter's keys, in port order. Case Sensitive = NO sorts string keys
@@ -448,12 +452,7 @@ class _ModelBuilder:
         t = self.m.transformation_of(inst.name)
         up = self._from(inst, self.incoming[inst.name])
         inputs, filters = self._inputs(inst, t, up, self.incoming[inst.name])
-
-        def ref(name: str) -> str:
-            if name.upper() not in inputs:
-                raise Unsupported(f"{inst.name}: group condition refers to {name}, which is not an input port")
-            return inputs[name.upper()]
-
+        ref = self._input_ref(inst, inputs)
         conditions = {}
         for g in t.groups:
             if g.type == "OUTPUT":
@@ -535,12 +534,7 @@ class _ModelBuilder:
             raise Unsupported(f"aggregator {inst.name} has no group-by ports")
         up = self._from(inst, self.incoming[inst.name])
         inputs, filters = self._inputs(inst, t, up, self.incoming[inst.name])
-
-        def ref(name: str) -> str:
-            if name.upper() not in inputs:
-                raise Unsupported(f"{inst.name}: expression refers to {name}, which is not an input port")
-            return inputs[name.upper()]
-
+        ref = self._input_ref(inst, inputs)
         needed = self._needed_outputs(inst)
         columns = []
         for p in t.ports:
@@ -558,8 +552,10 @@ class _ModelBuilder:
         return _select(columns, up, where=filters, group_by=[inputs[k] for k in keys])
 
     def _sql(self, inst: Instance, node: Node, ref: Callable[[str], str], *, aggregates: bool = False) -> str:
-        if not aggregates and _aggregate_call(node):
-            raise Unsupported(f"{inst.name}: aggregate function {_aggregate_call(node)} outside an Aggregator")
+        if not aggregates:
+            name = _aggregate_call(node)
+            if name:
+                raise Unsupported(f"{inst.name}: aggregate function {name} outside an Aggregator")
         found: list[str] = []
         sql = to_sql(node, ref=ref, param=self._param, warnings=found)
         for message in found:
@@ -614,7 +610,7 @@ class _Variables:
     """Variable ports of one Expression, evaluated in port order (design §3). A reference to an
     earlier variable is the current row's value, so it is inlined; to itself or a later one, it is
     the previous row's value: NULL with a TODO and a warning, or _PreviousRow when strict.
-    `fixed` gives variables already translated (counters)."""
+    `rendered` starts with the variables already translated (counters) and caches the rest."""
 
     builder: _ModelBuilder
     inst: Instance
@@ -653,34 +649,45 @@ class _Variables:
 
 
 def _counter_condition(v: Port) -> Node | None:
-    """c, if variable v is `IIF(c, v + 1, 1)` (or `1 + v`)."""
+    """c, if variable v is `IIF(c, v + 1, 1)`."""
     if not v.expression:
         return None
     try:
         node = parse(v.expression)
     except Unsupported:
         return None
-
-    def is_one(n: Node) -> bool:
-        return isinstance(n, Literal) and n.kind == "number" and n.value == "1"
-
-    def is_self(n: Node) -> bool:
-        return isinstance(n, Ref) and n.name.upper() == v.name.upper()
-
-    match node:
-        case Call(name="IIF", args=(c, Binary(op="+", left=a, right=b), last)) if is_one(last) and (
-            (is_self(a) and is_one(b)) or (is_one(a) and is_self(b))
-        ):
-            return c
+    if not (isinstance(node, Call) and node.name == "IIF" and len(node.args) == 3):
+        return None
+    condition, increment, reset = node.args
+    adds_one = (
+        isinstance(increment, Binary)
+        and increment.op == "+"
+        and isinstance(increment.left, Ref)
+        and increment.left.name.upper() == v.name.upper()
+        and _is_one(increment.right)
+    )
+    if adds_one and _is_one(reset):
+        return condition
     return None
+
+
+def _is_one(n: Node) -> bool:
+    return isinstance(n, Literal) and n.kind == "number" and n.value == "1"
+
+
+def _counter_column(variable: str) -> str:
+    return f"pwc2dbt_grp_{variable.lower()}"
 
 
 # ---------------------------------------------------------------- helpers
 
 
 def _alias(sql: str, port: str) -> str:
+    """`sql as port`, leaving out the alias when the column already has that name."""
     name = ident(port)
-    return sql if sql == name or sql.endswith(f".{name}") else f"{sql} as {name}"
+    if sql == name or sql.endswith(f".{name}"):
+        return sql
+    return f"{sql} as {name}"
 
 
 def _select(
@@ -689,11 +696,11 @@ def _select(
     *,
     where: list[str] = (),
     group_by: list[str] = (),
-    distinct: str = "",
+    distinct: bool = False,
     indent: str = _INDENT,
 ) -> str:
     outer = indent[:-4]
-    sql = f"{outer}select{distinct}\n" + ",\n".join(indent + c for c in columns) + f"\n{outer}from {source}"
+    sql = f"{outer}select{' distinct' if distinct else ''}\n" + ",\n".join(indent + c for c in columns) + f"\n{outer}from {source}"
     if where:
         sql += f"\n{outer}where " + f"\n{outer}  and ".join(where)
     if group_by:
@@ -731,22 +738,15 @@ def _equalities(node: Node, where: str) -> list[tuple[str, str]]:
     raise Unsupported(f"{where}: join condition must be port = port, ANDed; got {dump(node)}")
 
 
-def _children(node: Node) -> tuple[Node, ...]:
-    match node:
-        case Call(args=args):
-            return args
-        case Unary(operand=x):
-            return (x,)
-        case Binary(left=a, right=b):
-            return (a, b)
-    return ()
-
-
 def _aggregate_call(node: Node) -> str | None:
     """Name of the first aggregate function in the expression, if any."""
     if isinstance(node, Call) and node.name in _AGGREGATES:
         return node.name
-    return next((name for c in _children(node) if (name := _aggregate_call(c))), None)
+    for c in children(node):
+        name = _aggregate_call(c)
+        if name:
+            return name
+    return None
 
 
 def _check_aggregate(node: Node, keys: set[str], inst: str, port: str, inside: bool = False) -> None:
@@ -757,11 +757,8 @@ def _check_aggregate(node: Node, keys: set[str], inst: str, port: str, inside: b
         inside = True
     if isinstance(node, Ref) and not inside and node.name.upper() not in keys:
         raise Unsupported(f"{inst}: port {port} is neither grouped nor aggregated ({node.name})")
-    for c in _children(node):
+    for c in children(node):
         _check_aggregate(c, keys, inst, port, inside)
-
-
-_NUMERIC_TYPES = {"decimal", "double", "integer", "small integer", "bigint", "real"}
 
 
 def _is_numeric(node: Node, t: Transformation) -> bool:

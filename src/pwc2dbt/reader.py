@@ -116,14 +116,11 @@ def _mapping(el: ET.Element, reusable: dict[str, Transformation]) -> Mapping:
 
     instances: dict[str, Instance] = {}
     for i in el.findall("INSTANCE"):
-        assoc = i.find("ASSOCIATED_SOURCE_INSTANCE")
         inst = Instance(
             name=i.get("NAME", ""),
             kind=i.get("TYPE", "").lower(),
             ref_name=i.get("TRANSFORMATION_NAME", ""),
             transformation_type=i.get("TRANSFORMATION_TYPE", ""),
-            attributes=_attributes(i),
-            associated_source=assoc.get("NAME") if assoc is not None else None,
             dbd=i.get("DBDNAME", ""),
         )
         _add_unique(instances, inst, f"instance in {name}")
@@ -159,8 +156,7 @@ def _validate(repo: Repository, m: Mapping) -> None:
         if inst.kind == "source":
             table = repo.source_for(inst)
             if table is None:
-                where = f"DBD {inst.dbd!r}" if inst.dbd else "any DBD (no DBDNAME on instance, and the name is missing or ambiguous)"
-                raise ReaderError(f"{m.name}: source instance {inst.name} refers to unknown source {inst.ref_name} in {where}")
+                raise ReaderError(f"{m.name}: source instance {inst.name} refers to unknown source {inst.ref_name} in DBD {inst.dbd!r}")
         elif inst.kind == "target":
             table = repo.targets.get(inst.ref_name)
         elif inst.kind == "transformation":
@@ -193,10 +189,7 @@ def _attributes(el: ET.Element) -> dict[str, str]:
 
 
 def _int(value: str | None) -> int:
-    try:
-        return int(value) if value else 0
-    except ValueError:
-        return 0
+    return int(value) if value else 0
 
 
 def _add_unique(d: dict, item, what: str) -> None:

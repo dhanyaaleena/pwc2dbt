@@ -20,7 +20,7 @@ import re
 import shutil
 import subprocess
 import sys
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 
 import duckdb
@@ -40,8 +40,6 @@ class Pair:
     model: str  # same name on both sides
     key: list[str]  # jaffle-shop's key column names; ours are mapped through `columns`
     columns: dict[str, str]  # our column -> jaffle-shop's column
-    ours_only: list[str] = field(default_factory=list)
-    theirs_only: list[str] = field(default_factory=list)
 
 
 _STG_PRODUCTS = {
@@ -246,7 +244,7 @@ CAUSES: dict[tuple[str, str], str] = {
 def run(cmd: list[str], cwd: Path) -> None:
     print("+", " ".join(cmd), f"(in {cwd})", flush=True)
     result = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True)
-    if result.returncode not in (0,):
+    if result.returncode != 0:
         print(result.stdout[-4000:], result.stderr[-4000:], sep="\n")
         raise SystemExit(f"failed: {' '.join(cmd)}")
 
@@ -327,33 +325,49 @@ def compare(ours_db: Path, jaffle_db: Path) -> tuple[list[Difference], dict[str,
         our_key = {v: k for k, v in p.columns.items()}
         on = " and ".join(f"o.{our_key[k]} = j.{k}" for k in p.key)
         joined = f"{ours} o full join {theirs} j on {on}"
-        missing = con.sql(f"select count(*) filter (where j.{p.key[0]} is null), count(*) filter (where o.{our_key[p.key[0]]} is null) from {joined}").fetchall()[0]
-        if any(missing):
-            example = con.sql(
-                f"select coalesce(o.{our_key[p.key[0]]}, j.{p.key[0]}), o.{our_key[p.key[0]]} is null from {joined} "
-                f"where o.{our_key[p.key[0]]} is null or j.{p.key[0]} is null order by 1 limit 1"  # stable example
-            ).fetchall()[0]
-            side = "jaffle-shop only" if example[1] else "ours only"
-            diffs.append(Difference(p.model, "rows", f"{missing[0]:,} rows only in ours, {missing[1]:,} only in jaffle-shop (e.g. {p.key[0]} {example[0]}, {side})"))
+        rows = _compare_rows(con, p, our_key, joined)
+        if rows:
+            diffs.append(rows)
 
         for mine, theirs_col in p.columns.items():
-            if theirs_col in p.key:
-                same[p.model].append(mine)
-                continue
-            j = f"j.{theirs_col}"
-            if their_types[theirs_col] == "BOOLEAN":
-                j = f"cast({j} as integer)"
-            where = f"o.{mine} is distinct from {j}"
-            both = " and ".join(f"o.{our_key[k]} is not null and j.{k} is not null" for k in p.key)
-            n = con.sql(f"select count(*) from {joined} where {both} and {where}").fetchall()[0][0]
-            if n:
-                order = ", ".join(f"j.{k}" for k in p.key)  # the whole key, so the example is the same on every run
-                key, a, b = con.sql(f"select j.{p.key[0]}, o.{mine}, {j} from {joined} where {both} and {where} order by {order} limit 1").fetchall()[0]
-                total = con.sql(f"select count(*) from {joined} where {both}").fetchall()[0][0]
-                diffs.append(Difference(p.model, mine, f"{n:,} of {total:,} rows differ (e.g. {p.key[0]} {key}: ours {_fmt(a)}, jaffle-shop {_fmt(b)})"))
+            diff = None
+            if theirs_col not in p.key:
+                diff = _compare_column(con, p, our_key, joined, mine, theirs_col, their_types[theirs_col])
+            if diff:
+                diffs.append(diff)
             else:
                 same[p.model].append(mine)
     return diffs, counts, same
+
+
+def _compare_rows(con, p: Pair, our_key: dict[str, str], joined: str) -> Difference | None:
+    """Keys found on only one side."""
+    ours_k, theirs_k = f"o.{our_key[p.key[0]]}", f"j.{p.key[0]}"
+    missing = con.sql(f"select count(*) filter (where {theirs_k} is null), count(*) filter (where {ours_k} is null) from {joined}").fetchall()[0]
+    if not any(missing):
+        return None
+    example = con.sql(
+        f"select coalesce({ours_k}, {theirs_k}), {ours_k} is null from {joined} "
+        f"where {ours_k} is null or {theirs_k} is null order by 1 limit 1"  # stable example
+    ).fetchall()[0]
+    side = "jaffle-shop only" if example[1] else "ours only"
+    return Difference(p.model, "rows", f"{missing[0]:,} rows only in ours, {missing[1]:,} only in jaffle-shop (e.g. {p.key[0]} {example[0]}, {side})")
+
+
+def _compare_column(con, p: Pair, our_key: dict[str, str], joined: str, mine: str, theirs_col: str, their_type: str) -> Difference | None:
+    """Values that differ on rows matched by key. Booleans are compared as 1/0."""
+    j = f"j.{theirs_col}"
+    if their_type == "BOOLEAN":
+        j = f"cast({j} as integer)"
+    where = f"o.{mine} is distinct from {j}"
+    both = " and ".join(f"o.{our_key[k]} is not null and j.{k} is not null" for k in p.key)
+    n = con.sql(f"select count(*) from {joined} where {both} and {where}").fetchall()[0][0]
+    if not n:
+        return None
+    order = ", ".join(f"j.{k}" for k in p.key)  # the whole key, so the example is the same on every run
+    key, a, b = con.sql(f"select j.{p.key[0]}, o.{mine}, {j} from {joined} where {both} and {where} order by {order} limit 1").fetchall()[0]
+    total = con.sql(f"select count(*) from {joined} where {both}").fetchall()[0][0]
+    return Difference(p.model, mine, f"{n:,} of {total:,} rows differ (e.g. {p.key[0]} {key}: ours {_fmt(a)}, jaffle-shop {_fmt(b)})")
 
 
 def _fmt(v) -> str:

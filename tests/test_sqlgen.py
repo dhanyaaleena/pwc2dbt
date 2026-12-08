@@ -8,9 +8,9 @@ import pytest
 from seeds import SEEDS, load_sources
 from xmlfixture import Export, port
 
-from pwc2dbt.expr import parse
+from pwc2dbt.expr import Unsupported, parse
 from pwc2dbt.sqlexpr import ident, to_sql
-from pwc2dbt.sqlgen import Resolver, Unsupported, dbt_resolver, generate_model
+from pwc2dbt.sqlgen import Resolver, dbt_resolver, generate_model
 
 duckdb = pytest.importorskip("duckdb")
 
@@ -271,9 +271,8 @@ def test_counter_follows_the_sorter_order(tmp_path, attrs, direction, order):
     assert model.warnings == []
 
 
-@pytest.mark.parametrize("increment", ["v_SEQ + 1", "1 + v_SEQ"])
-def test_counter_resets_where_the_condition_is_not_true(tmp_path, increment):
-    variables = [port("v_SEQ", "LOCAL VARIABLE", "decimal", expr=f"IIF(FLAG = 1, {increment}, 1)")]
+def test_counter_resets_where_the_condition_is_not_true(tmp_path):
+    variables = [port("v_SEQ", "LOCAL VARIABLE", "decimal", expr="IIF(FLAG = 1, v_SEQ + 1, 1)")]
     x = counter_export(variables, {"ID": "ASCENDING"}, name_default="ERROR('Transformation Error')")
     rows, _, model = run(x.read(tmp_path), "OUT", {"events": ROWS_TO_COUNT})
     assert rows == [
