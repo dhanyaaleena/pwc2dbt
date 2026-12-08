@@ -121,7 +121,7 @@ Same values: `order_id`, `customer_id`, `location_id`, `ordered_at_day` (`ordere
 
   **Why:** The XML's `ORDERS` target has no `*_cents` columns and no item counts. `AGG_ITEMS_BY_ORDER` computes `ITEMS_COUNT = COUNT(*)`, but nothing wires it to the target, and food/drink come as `HAS_FOOD_ITEMS` / `HAS_DRINK_ITEMS` (`MAX` of the 1/0 flags, which match jaffle-shop's `is_food_order` / `is_drink_order`) rather than counts.
 
-- **Rows**: 0 rows only in ours, 483 only in jaffle-shop (e.g. order_id cdc6bf69-9152-4ef0-93d7-284885530cd2, jaffle-shop only).
+- **Rows**: 0 rows only in ours, 483 only in jaffle-shop (e.g. order_id 001c7f6d-8ac1-4e40-88f5-bd907a9d94c8, jaffle-shop only).
 
   **Why:** `JNR_ORDERS_ITEMS_AGG` is a Master Outer join with `STG_ORDERS` on the master side. Master Outer keeps every detail row (the per-order item summary from `AGG_ITEMS_BY_ORDER`) and drops unmatched master rows, so as written it is `items_summary LEFT JOIN orders`, and orders with no items disappear. jaffle-shop does `orders LEFT JOIN order_items_summary`. The missing orders are the 483 with no items.
 

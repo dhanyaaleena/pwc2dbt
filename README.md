@@ -26,7 +26,7 @@ Run the output on the jaffle-shop data (seeds first: dbt doesn't order `source()
 
 ```bash
 cp reference/jaffle-shop/seeds/jaffle-data/raw_*.csv out/seeds/
-cd out && ../.venv/bin/dbt seed --profiles-dir . && ../.venv/bin/dbt build --profiles-dir .
+(cd out && ../.venv/bin/dbt seed --profiles-dir . && ../.venv/bin/dbt build --profiles-dir .)
 ```
 
 Tests, and the comparison with jaffle-shop:

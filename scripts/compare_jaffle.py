@@ -331,7 +331,7 @@ def compare(ours_db: Path, jaffle_db: Path) -> tuple[list[Difference], dict[str,
         if any(missing):
             example = con.sql(
                 f"select coalesce(o.{our_key[p.key[0]]}, j.{p.key[0]}), o.{our_key[p.key[0]]} is null from {joined} "
-                f"where o.{our_key[p.key[0]]} is null or j.{p.key[0]} is null limit 1"
+                f"where o.{our_key[p.key[0]]} is null or j.{p.key[0]} is null order by 1 limit 1"  # stable example
             ).fetchall()[0]
             side = "jaffle-shop only" if example[1] else "ours only"
             diffs.append(Difference(p.model, "rows", f"{missing[0]:,} rows only in ours, {missing[1]:,} only in jaffle-shop (e.g. {p.key[0]} {example[0]}, {side})"))
@@ -347,7 +347,8 @@ def compare(ours_db: Path, jaffle_db: Path) -> tuple[list[Difference], dict[str,
             both = " and ".join(f"o.{our_key[k]} is not null and j.{k} is not null" for k in p.key)
             n = con.sql(f"select count(*) from {joined} where {both} and {where}").fetchall()[0][0]
             if n:
-                key, a, b = con.sql(f"select j.{p.key[0]}, o.{mine}, {j} from {joined} where {both} and {where} order by 1 limit 1").fetchall()[0]
+                order = ", ".join(f"j.{k}" for k in p.key)  # the whole key, so the example is the same on every run
+                key, a, b = con.sql(f"select j.{p.key[0]}, o.{mine}, {j} from {joined} where {both} and {where} order by {order} limit 1").fetchall()[0]
                 total = con.sql(f"select count(*) from {joined} where {both}").fetchall()[0][0]
                 diffs.append(Difference(p.model, mine, f"{n:,} of {total:,} rows differ (e.g. {p.key[0]} {key}: ours {_fmt(a)}, jaffle-shop {_fmt(b)})"))
             else:
