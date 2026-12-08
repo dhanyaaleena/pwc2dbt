@@ -1,7 +1,7 @@
 """Generate one dbt model (a CTE chain) per target instance (design §2).
 
-Supported so far: Source Qualifier, Expression, Joiner, Sorter, Router, Union, and the final
-select into the target.
+Supported so far: Source Qualifier, Expression, Joiner, Sorter, Router, Union, Aggregator, and
+the final select into the target.
 Any other transformation on the way to the target raises Unsupported; the caller stubs
 the model (design §5).
 
@@ -18,10 +18,10 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from pwc2dbt.checks import Finding
-from pwc2dbt.expr import Binary, Call, Literal, Node, Ref, dump, parse
+from pwc2dbt.expr import Binary, Call, Literal, Node, Ref, Unary, dump, parse
 from pwc2dbt.expr import Unsupported as Unsupported  # re-exported for callers
 from pwc2dbt.ir import Column, Connector, Instance, Mapping, Parameter, Port, Repository, Table, Transformation
-from pwc2dbt.sqlexpr import dbt_var, ident, quote, to_sql
+from pwc2dbt.sqlexpr import _AGGREGATES, dbt_var, ident, quote, to_sql
 
 # ---------------------------------------------------------------- public API
 
@@ -115,6 +115,8 @@ class _ModelBuilder:
                 ctes.append((name, self._joiner(i)))
             elif i.transformation_type == "Sorter":
                 ctes.append((name, self._sorter(i)))
+            elif i.transformation_type == "Aggregator":
+                ctes.append((name, self._aggregator(i)))
             elif i.transformation_type == "Router":
                 ctes.extend(self._router(i))  # one CTE per connected output group
             elif i.transformation_type == "Custom Transformation" and _is_union(self.m.transformation_of(name)):
@@ -445,7 +447,45 @@ class _ModelBuilder:
             raise Unsupported(f"{inst.name} has no connected input groups")
         return "\n\n    union all\n\n".join(branches)
 
-    def _sql(self, inst: Instance, node: Node, ref: Callable[[str], str]) -> str:
+    # ------------------------------------------------------------ aggregator
+
+    def _aggregator(self, inst: Instance) -> str:
+        """`group by` the group-by ports. Every output is a group-by port or an expression whose
+        port references all sit inside an aggregate function. PowerCenter would return the last
+        row's value for anything else, so that is unsupported."""
+        t = self.m.transformation_of(inst.name)
+        if any(p.is_variable for p in t.ports):
+            raise Unsupported(f"variable ports on aggregator {inst.name}")
+        keys = [p.name.upper() for p in t.ports if p.is_group_by]
+        if not keys:
+            raise Unsupported(f"aggregator {inst.name} has no group-by ports")
+        up = self._from(inst, self.incoming[inst.name])
+        inputs, filters = self._inputs(inst, t, up, self.incoming[inst.name])
+
+        def ref(name: str) -> str:
+            if name.upper() not in inputs:
+                raise Unsupported(f"{inst.name}: expression refers to {name}, which is not an input port")
+            return inputs[name.upper()]
+
+        needed = self._needed_outputs(inst)
+        columns = []
+        for p in t.ports:
+            if not p.is_output or p.name.upper() not in needed:
+                continue
+            if p.is_group_by:
+                sql = inputs[p.name.upper()]
+            elif p.is_input or not p.expression:
+                raise Unsupported(f"{inst.name}: port {p.name} is neither grouped nor aggregated")
+            else:
+                node = parse(p.expression)
+                _check_aggregate(node, set(keys), inst.name, p.name)
+                sql = self._sql(inst, node, ref, aggregates=True)
+            columns.append(_alias(sql, p.name))
+        return _select(columns, up, where=filters, group_by=[inputs[k] for k in keys])
+
+    def _sql(self, inst: Instance, node: Node, ref: Callable[[str], str], *, aggregates: bool = False) -> str:
+        if not aggregates and _aggregate_call(node):
+            raise Unsupported(f"{inst.name}: aggregate function {_aggregate_call(node)} outside an Aggregator")
         found: list[str] = []
         sql = to_sql(node, ref=ref, param=self._param, warnings=found)
         for message in found:
@@ -493,11 +533,21 @@ def _alias(sql: str, port: str) -> str:
     return sql if sql == name or sql.endswith(f".{name}") else f"{sql} as {name}"
 
 
-def _select(columns: list[str], source: str, *, where: list[str] = (), distinct: str = "", indent: str = _INDENT) -> str:
+def _select(
+    columns: list[str],
+    source: str,
+    *,
+    where: list[str] = (),
+    group_by: list[str] = (),
+    distinct: str = "",
+    indent: str = _INDENT,
+) -> str:
     outer = indent[:-4]
     sql = f"{outer}select{distinct}\n" + ",\n".join(indent + c for c in columns) + f"\n{outer}from {source}"
     if where:
         sql += f"\n{outer}where " + f"\n{outer}  and ".join(where)
+    if group_by:
+        sql += f"\n{outer}group by " + ", ".join(group_by)
     return sql
 
 
@@ -529,6 +579,36 @@ def _equalities(node: Node, where: str) -> list[tuple[str, str]]:
         case Binary(op="=", left=Ref(name=a), right=Ref(name=b)):
             return [(a, b)]
     raise Unsupported(f"{where}: join condition must be port = port, ANDed; got {dump(node)}")
+
+
+def _children(node: Node) -> tuple[Node, ...]:
+    match node:
+        case Call(args=args):
+            return args
+        case Unary(operand=x):
+            return (x,)
+        case Binary(left=a, right=b):
+            return (a, b)
+    return ()
+
+
+def _aggregate_call(node: Node) -> str | None:
+    """Name of the first aggregate function in the expression, if any."""
+    if isinstance(node, Call) and node.name in _AGGREGATES:
+        return node.name
+    return next((name for c in _children(node) if (name := _aggregate_call(c))), None)
+
+
+def _check_aggregate(node: Node, keys: set[str], inst: str, port: str, inside: bool = False) -> None:
+    """Port references must be group-by ports or sit inside an aggregate; no nested aggregates."""
+    if isinstance(node, Call) and node.name in _AGGREGATES:
+        if inside:
+            raise Unsupported(f"{inst}: nested aggregate in {port}")
+        inside = True
+    if isinstance(node, Ref) and not inside and node.name.upper() not in keys:
+        raise Unsupported(f"{inst}: port {port} is neither grouped nor aggregated ({node.name})")
+    for c in _children(node):
+        _check_aggregate(c, keys, inst, port, inside)
 
 
 def _no_refs(inst: Instance, port: str) -> Callable[[str], str]:

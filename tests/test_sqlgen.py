@@ -423,6 +423,132 @@ def test_sorter_passes_rows_through_and_distinct_compares_all_ports(tmp_path):
     assert "select distinct" in cte(model.sql, "srt")
 
 
+# ------------------------------------------------------------ aggregator
+
+ORDERS = [("ORDER_ID", "varchar2", 36, 0), ("CUSTOMER_ID", "varchar2", 36, 0), ("STATUS", "varchar2", 10, 0), ("AMOUNT", "number(p,s)", 12, 2)]
+ORDER_ROWS = """select * from (values
+    ('o1', 'c1', 'LOW', 10.50), ('o2', 'c1', 'HIGH', 20.00), ('o3', 'c1', 'HIGH', null),
+    ('o4', 'c2', 'LOW', 5.00), ('o6', 'c2', null, 100.00),
+    ('o5', null, 'HIGH', 7.00),
+    ('o7', 'c3', 'LOW', null)
+) t(order_id, customer_id, status, amount)"""
+
+
+def aggregator_export(ports: list[dict], wired_out: list[str], target_columns: list[tuple]) -> Export:
+    x = Export()
+    x.source("ORDERS", ORDERS)
+    x.source_qualifier("SQ_ORDERS", "ORDERS")
+    x.transformation("AGG", "Aggregator", ports, {"Sorted Input": "NO"})
+    x.connect("SQ_ORDERS", "AGG", [p["NAME"] for p in ports if p["PORTTYPE"] != "OUTPUT"])  # every input, same name
+    x.target("OUT", target_columns)
+    x.connect("AGG", "OUT", wired_out)
+    return x
+
+
+def agg_port(name, expr, datatype="decimal", group_by=False):
+    p = port(name, "INPUT/OUTPUT" if group_by else "OUTPUT", datatype, expr=expr, default=None if group_by else "ERROR('transformation error')")
+    if group_by:
+        p["EXPRESSIONTYPE"] = "GROUPBY"
+    return p
+
+
+INPUTS = [
+    port("ORDER_ID", "INPUT"),
+    port("STATUS", "INPUT", default="ERROR('Transformation Error')"),  # NULL status: row skipped before grouping
+    port("AMOUNT", "INPUT", "decimal", precision=12, scale=2),
+]
+
+
+def test_aggregator_groups_and_aggregates(tmp_path):
+    x = aggregator_export(
+        [
+            agg_port("CUSTOMER_ID", "CUSTOMER_ID", "string", group_by=True),
+            agg_port("ORDER_COUNT", "COUNT(*)", "integer"),
+            agg_port("AMOUNT_COUNT", "COUNT(AMOUNT)", "integer"),
+            agg_port("TOTAL", "SUM(AMOUNT)"),
+            agg_port("MAX_AMOUNT", "MAX(AMOUNT)"),
+            agg_port("HIGH_ORDERS", "SUM(IIF(STATUS = 'HIGH', 1, 0))", "integer"),
+            *INPUTS,
+        ],
+        ["CUSTOMER_ID", "ORDER_COUNT", "AMOUNT_COUNT", "TOTAL", "MAX_AMOUNT", "HIGH_ORDERS"],
+        [
+            ("CUSTOMER_ID", "varchar2", 36, 0),
+            ("ORDER_COUNT", "number(p,s)", 9, 0),
+            ("AMOUNT_COUNT", "number(p,s)", 9, 0),
+            ("TOTAL", "number(p,s)", 12, 2),
+            ("MAX_AMOUNT", "number(p,s)", 12, 2),
+            ("HIGH_ORDERS", "number(p,s)", 9, 0),
+        ],
+    )
+    rows, _, model = run(x.read(tmp_path), "OUT", {"orders": ORDER_ROWS})
+    assert rows == [
+        ("c1", 3, 2, Decimal("30.50"), Decimal("20.00"), 2),  # COUNT(*) counts the NULL amount, COUNT(AMOUNT) doesn't
+        ("c2", 1, 1, Decimal("5.00"), Decimal("5.00"), 0),  # o6 (NULL status) is skipped before the aggregate
+        ("c3", 1, 0, None, None, 0),  # only NULL amounts: SUM and MAX are NULL
+        (None, 1, 1, Decimal("7.00"), Decimal("7.00"), 1),  # NULL keys form one group
+    ]
+    agg = cte(model.sql, "agg")
+    assert agg.rstrip().endswith("where sq_orders.status is not null\n    group by sq_orders.customer_id")
+    assert "count(*) as order_count" in agg
+    assert [str(w) for w in model.warnings] == [
+        "WARN [m_test/AGG] rows with a NULL STATUS are skipped (input default ERROR); PowerCenter logs them as errors"
+    ]
+
+
+def test_aggregator_with_two_group_by_ports(tmp_path):
+    x = aggregator_export(
+        [
+            agg_port("CUSTOMER_ID", "CUSTOMER_ID", "string", group_by=True),
+            agg_port("STATUS", "STATUS", "string", group_by=True),
+            agg_port("ORDER_COUNT", "COUNT(ORDER_ID)", "integer"),
+            port("ORDER_ID", "INPUT"),
+            port("AMOUNT", "INPUT", "decimal"),  # wired in, unused: fine
+        ],
+        ["CUSTOMER_ID", "STATUS", "ORDER_COUNT"],
+        [("CUSTOMER_ID", "varchar2", 36, 0), ("STATUS", "varchar2", 10, 0), ("ORDER_COUNT", "number(p,s)", 9, 0)],
+    )
+    rows, _, model = run(x.read(tmp_path), "OUT", {"orders": ORDER_ROWS})
+    assert rows == [
+        ("c1", "HIGH", 2), ("c1", "LOW", 1), ("c2", "LOW", 1), ("c2", None, 1), ("c3", "LOW", 1), (None, "HIGH", 1)
+    ]  # fmt: skip
+    assert "group by sq_orders.customer_id, sq_orders.status" in model.sql
+
+
+@pytest.mark.parametrize(
+    "extra, message",
+    [
+        # an input/output port that isn't grouped: PowerCenter would return the last row's value
+        ([port("STATUS", "INPUT/OUTPUT")], "port STATUS is neither grouped nor aggregated"),
+        ([agg_port("X", "AMOUNT + SUM(AMOUNT)")], r"port X is neither grouped nor aggregated \(AMOUNT\)"),
+        ([agg_port("X", "SUM(MAX(AMOUNT))")], "nested aggregate in X"),
+    ],
+)
+def test_aggregator_unsupported_ports(tmp_path, extra, message):
+    ports = [agg_port("CUSTOMER_ID", "CUSTOMER_ID", "string", group_by=True), port("AMOUNT", "INPUT", "decimal"), *extra]
+    x = aggregator_export(ports, ["CUSTOMER_ID", extra[0]["NAME"]], [("CUSTOMER_ID", "varchar2", 36, 0), (extra[0]["NAME"], "varchar2", 36, 0)])
+    repo = x.read(tmp_path)
+    with pytest.raises(Unsupported, match=message):
+        generate_model(repo, repo.mappings[0], "OUT", PLAIN)
+
+
+def test_aggregator_needs_a_group_by_port(tmp_path):
+    x = aggregator_export([agg_port("N", "COUNT(*)", "integer"), port("AMOUNT", "INPUT", "decimal")], ["N"], [("N", "number(p,s)", 9, 0)])
+    repo = x.read(tmp_path)
+    with pytest.raises(Unsupported, match="aggregator AGG has no group-by ports"):
+        generate_model(repo, repo.mappings[0], "OUT", PLAIN)
+
+
+def test_aggregate_function_outside_an_aggregator(tmp_path):
+    x = customers_export()
+    x.transformation("EXP", "Expression", [port("ID", "INPUT/OUTPUT", "decimal"), port("X", "OUTPUT", "decimal", expr="SUM(ID)")])
+    x.connect("SQ_CUSTOMERS", "EXP", ["ID"])
+    x.target("DIM", [("X", "number(p,s)", 10, 0)])
+    x.connect("EXP", "DIM", ["X"])
+    repo = x.read(tmp_path)
+    with pytest.raises(Unsupported, match="aggregate function SUM outside an Aggregator"):
+        generate_model(repo, repo.mappings[0], "DIM", PLAIN)
+
+
 # ------------------------------------------------------------ input defaults
 
 
@@ -570,7 +696,7 @@ def test_seeds_are_typed_from_the_xml(sample_repo, seeded):
 
 
 def test_sample_models_run_on_seeds(sample_repo, seeded):
-    """The targets that only need SQ + Expression, built in dependency order on the raw seeds."""
+    """The targets supported so far, built in dependency order on the raw seeds."""
     con = seeded
 
     warnings, counts = {}, {}
@@ -583,6 +709,8 @@ def test_sample_models_run_on_seeds(sample_repo, seeded):
         ("m_FL_JS_STAGING_FULL", "STG_ORDERS"),  # sorter, swapped wires
         ("m_FL_JS_MARTS_CORE", "PRODUCTS"),  # reads the STG_* tables built just above
         ("m_FL_JS_MARTS_CORE", "SUPPLIES"),
+        ("m_FL_JS_MARTS_CORE", "ORDER_ITEMS"),  # 2 joins, supplies aggregated per product, master outer
+        ("m_FL_JS_MARTS_CORE", "CUSTOMERS"),  # orders aggregated per customer, master outer
     ]:
         model = generate_model(sample_repo, sample_repo.mapping(mapping), target, PLAIN)
         con.execute(f"create table {model.name} as {model.sql}")
@@ -600,6 +728,9 @@ def test_sample_models_run_on_seeds(sample_repo, seeded):
         "stg_orders": 61948,  # = raw_orders
         "products": 10,
         "supplies": 65,
+        # every product has supplies and sells, so the reversed outer join gives the intended rows (analysis §4.2)
+        "order_items": 90900,
+        "customers": 935,  # every customer has an order (analysis §4.4)
     }
     assert warnings == {
         "stg_customers": [],
@@ -620,6 +751,8 @@ def test_sample_models_run_on_seeds(sample_repo, seeded):
         ],
         "products": [],
         "supplies": [],
+        "order_items": [],
+        "customers": [],
     }
     # The XML wires dollars into PRODUCT_PRICE_CENTS and cents into PRODUCT_PRICE; kept literally.
     price = con.sql("select product_price, product_price_cents, is_food_item from stg_products where product_id = 'JAF-001'")
@@ -644,3 +777,21 @@ def test_sample_models_run_on_seeds(sample_repo, seeded):
         "tax_paid": 450,
         "order_total": Decimal("7950.00"),
     }
+
+    # One customer traced by hand from raw_orders: 3 orders, order_total 520 + 520 + 1664 = 2704,
+    # subtotal 500 + 500 + 1600, tax_paid 20 + 20 + 64. STG_ORDERS.ORDER_TOTAL holds those cents
+    # (swapped wires above), so LIFETIME_SPEND is 2704.00 where jaffle-shop has 27.04.
+    customer = con.sql("select * from customers where customer_id = '848bb1e9-3367-4758-8f73-e886fadfadab'")
+    assert dict(zip(customer.columns, customer.fetchall()[0])) == {
+        "customer_id": "848bb1e9-3367-4758-8f73-e886fadfadab",
+        "customer_name": "Tyler Evans",
+        "lifetime_orders": 3,
+        "first_order_date": datetime(2025, 6, 16),  # ORDERED_AT_DAY: the date at midnight
+        "last_order_date": datetime(2025, 6, 20),
+        "lifetime_spend": Decimal("2704.00"),
+        "lifetime_spend_pretax": Decimal("2600.00"),
+        "lifetime_tax_paid": Decimal("104.00"),
+        "customer_type": "returning",
+    }
+    # no order lost on the way: lifetime spend over all customers = raw order_total
+    assert con.sql("select sum(lifetime_spend) = (select sum(order_total) from raw_orders) from customers").fetchall() == [(True,)]
