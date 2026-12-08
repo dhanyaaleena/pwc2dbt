@@ -112,13 +112,22 @@ class Connector:
     to_port: str
 
 
+@dataclass(frozen=True)
+class Parameter:
+    """A mapping parameter or variable ($$NAME)."""
+
+    name: str  # including the $$ prefix
+    datatype: str  # PowerCenter port type, e.g. "date/time", "string", "integer"
+    default: str  # as exported, e.g. "12/31/2025 00:00:00"; "" if none
+
+
 @dataclass
 class Mapping:
     name: str
     instances: dict[str, Instance]
     transformations: dict[str, Transformation]  # keyed by transformation name (Instance.ref_name)
     connectors: list[Connector]
-    parameters: dict[str, str] = field(default_factory=dict)  # $$NAME -> default value
+    parameters: dict[str, Parameter] = field(default_factory=dict)  # keyed by $$NAME
 
     def transformation_of(self, instance: str) -> Transformation:
         return self.transformations[self.instances[instance].ref_name]

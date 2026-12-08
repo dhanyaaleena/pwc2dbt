@@ -4,7 +4,7 @@ import textwrap
 
 import pytest
 
-from pwc2dbt.ir import Connector
+from pwc2dbt.ir import Connector, Parameter
 from pwc2dbt.reader import ReaderError, read_export
 
 STAGING, CORE, ENRICHED = "m_FL_JS_STAGING_FULL", "m_FL_JS_MARTS_CORE", "m_FL_JS_MARTS_ENRICHED"
@@ -109,7 +109,9 @@ def test_connectors_kept_literally(sample_repo):
 
 
 def test_mapping_parameter(sample_repo):
-    assert sample_repo.mapping(ENRICHED).parameters == {"$$RUN_DATE": "12/31/2025 00:00:00"}
+    assert sample_repo.mapping(ENRICHED).parameters == {
+        "$$RUN_DATE": Parameter("$$RUN_DATE", "date/time", "12/31/2025 00:00:00")
+    }
     assert sample_repo.mapping(CORE).parameters == {}
 
 

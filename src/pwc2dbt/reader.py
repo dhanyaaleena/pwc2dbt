@@ -11,7 +11,7 @@ from __future__ import annotations
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-from pwc2dbt.ir import Column, Connector, Group, Instance, Mapping, Port, Repository, Table, Transformation
+from pwc2dbt.ir import Column, Connector, Group, Instance, Mapping, Parameter, Port, Repository, Table, Transformation
 
 
 class ReaderError(ValueError):
@@ -142,7 +142,10 @@ def _mapping(el: ET.Element, reusable: dict[str, Transformation]) -> Mapping:
             Connector(c.get("FROMINSTANCE", ""), c.get("FROMFIELD", ""), c.get("TOINSTANCE", ""), c.get("TOFIELD", ""))
             for c in el.findall("CONNECTOR")
         ],
-        parameters={v.get("NAME", ""): v.get("DEFAULTVALUE", "") for v in el.findall("MAPPINGVARIABLE")},
+        parameters={
+            v.get("NAME", ""): Parameter(v.get("NAME", ""), v.get("DATATYPE", ""), v.get("DEFAULTVALUE", ""))
+            for v in el.findall("MAPPINGVARIABLE")
+        },
     )
 
 
