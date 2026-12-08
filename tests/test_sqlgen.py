@@ -171,8 +171,9 @@ def test_earlier_variables_are_inlined(tmp_path):
 
 
 def test_previous_row_variable_is_null_with_warning(tmp_path):
-    """The sample's order-sequence pattern. v_PREV is assigned before it's compared, so the
-    comparison is always true (kept literally); v_SEQ + 1 needs the previous row: NULL + warning."""
+    """The sample's order-sequence pattern, but with no Sorter upstream there's no row order to count
+    in. v_PREV is assigned before it's compared, so the comparison is always true (kept literally);
+    v_SEQ + 1 needs the previous row: NULL + warning."""
     x = variables_export(
         [
             port("v_PREV", "LOCAL VARIABLE", "decimal", expr="CUSTOMER_ID"),
@@ -202,6 +203,116 @@ def test_later_variable_is_previous_row(tmp_path):
     rows, _, model = run(x.read(tmp_path), "OUT", {"events": EVENT_ROWS})
     assert rows == [(1, None, 10), (1, None, 20), (2, None, 5)]
     assert [w.message for w in model.warnings] == ["v_A reads v_B from the previous row; not translated, it is NULL in the SQL"]
+
+
+# ------------------------------------------------------------ counters after a sorter
+
+ROWS_TO_COUNT = """select * from (values
+    (1, 'b', 1, 'x'), (2, 'A', 1, 'x'), (3, 'a', 0, 'x'), (4, null, 1, null), (5, 'B', 1, 'x'), (6, 'c', null, 'x'), (7, 'C', 1, 'x')
+) t(id, key, flag, name)"""
+
+
+def counter_export(variables: list[dict], sort_keys: dict[str, str], sorter_attrs: dict | None = None, name_default=None) -> Export:
+    """SQ -> SRT (sort keys: port -> direction) -> EXP_SEQ (variables, output SEQ = v_SEQ) -> OUT(ID, SEQ)."""
+    x = Export()
+    x.source("EVENTS", [("ID", "number(p,s)", 10, 0), ("KEY", "varchar2", 10, 0), ("FLAG", "number(p,s)", 1, 0), ("NAME", "varchar2", 10, 0)])
+    x.source_qualifier("SQ_EVENTS", "EVENTS")
+    ports = [port("ID", "INPUT/OUTPUT", "decimal"), port("KEY"), port("FLAG", "INPUT/OUTPUT", "decimal"), port("NAME")]
+    for p in ports:
+        if p["NAME"] in sort_keys:
+            p["ISSORTKEY"], p["SORTDIRECTION"] = "YES", sort_keys[p["NAME"]]
+    x.transformation("SRT", "Sorter", ports, {"Case Sensitive": "YES", "Null Treated Low": "NO", "Distinct": "NO", **(sorter_attrs or {})})
+    x.connect("SQ_EVENTS", "SRT", ["ID", "KEY", "FLAG", "NAME"])
+    x.transformation(
+        "EXP_SEQ",
+        "Expression",
+        [
+            port("ID", "INPUT/OUTPUT", "decimal"),
+            port("KEY", "INPUT"),
+            port("FLAG", "INPUT", "decimal"),
+            port("NAME", "INPUT", default=name_default),
+            *variables,
+            port("SEQ", "OUTPUT", "decimal", expr="v_SEQ"),
+        ],
+    )
+    x.connect("SRT", "EXP_SEQ", ["ID", "KEY", "FLAG", "NAME"])
+    x.target("OUT", [("ID", "number(p,s)", 10, 0), ("SEQ", "number(p,s)", 10, 0)])
+    x.connect("EXP_SEQ", "OUT", ["ID", "SEQ"])
+    return x
+
+
+# The sample's pattern: v_PREV is set before the comparison, so it only resets on a NULL key.
+SAMPLE_COUNTER = [
+    port("v_PREV", "LOCAL VARIABLE", "string", expr="KEY"),
+    port("v_SEQ", "LOCAL VARIABLE", "decimal", expr="IIF(v_PREV = KEY, v_SEQ + 1, 1)"),
+]
+
+
+@pytest.mark.parametrize(
+    "attrs, direction, order",
+    [
+        # Case Sensitive = NO: 'A'/'a' sort together (ties by byte order); Null Treated Low: NULL first
+        ({"Case Sensitive": "NO", "Null Treated Low": "YES"}, "ASCENDING", [4, 2, 3, 5, 1, 7, 6]),
+        # case-sensitive, byte order: upper case first; nulls high: NULL last
+        ({"Case Sensitive": "YES", "Null Treated Low": "NO"}, "ASCENDING", [2, 5, 7, 3, 1, 6, 4]),
+        # descending with nulls low: NULL is the lowest value, so last
+        ({"Case Sensitive": "YES", "Null Treated Low": "YES"}, "DESCENDING", [6, 1, 3, 7, 5, 2, 4]),
+        ({"Case Sensitive": "NO", "Null Treated Low": "NO"}, "DESCENDING", [4, 6, 7, 1, 5, 3, 2]),
+    ],
+)
+def test_counter_follows_the_sorter_order(tmp_path, attrs, direction, order):
+    rows, _, model = run(counter_export(SAMPLE_COUNTER, {"KEY": direction}, attrs).read(tmp_path), "OUT", {"events": ROWS_TO_COUNT})
+    # Counts up in sort order and starts again at 1 after the NULL key (NULL = NULL is not TRUE).
+    expected, seq = {}, 0
+    for id_ in order:
+        seq = 1 if id_ == 4 else seq + 1
+        expected[id_] = seq
+    assert dict(rows) == expected
+    assert model.warnings == []
+
+
+@pytest.mark.parametrize("increment", ["v_SEQ + 1", "1 + v_SEQ"])
+def test_counter_resets_where_the_condition_is_not_true(tmp_path, increment):
+    variables = [port("v_SEQ", "LOCAL VARIABLE", "decimal", expr=f"IIF(FLAG = 1, {increment}, 1)")]
+    x = counter_export(variables, {"ID": "ASCENDING"}, name_default="ERROR('Transformation Error')")
+    rows, _, model = run(x.read(tmp_path), "OUT", {"events": ROWS_TO_COUNT})
+    assert rows == [
+        (1, 1),  # first row: the variable starts at 0, so 0 + 1
+        (2, 2),
+        (3, 1),  # FLAG 0: reset
+        # 4 has a NULL NAME (input default ERROR): skipped before it is counted
+        (5, 2),
+        (6, 1),  # FLAG NULL: the IIF condition is not TRUE, so reset
+        (7, 2),
+    ]
+    groups = cte(model.sql, "exp_seq__groups")
+    assert "where srt.name is not null" in groups  # the filter sits before the window
+    assert "row_number() over (partition by exp_seq__groups.pwc2dbt_grp_v_seq order by exp_seq__groups.pwc2dbt_seq) as seq" in model.sql
+    assert [w.message for w in model.warnings] == [
+        "rows with a NULL NAME are skipped (input default ERROR); PowerCenter logs them as errors"
+    ]  # once, although the inputs are read twice
+
+
+def test_counter_whose_condition_reads_the_previous_row_is_not_recognised(tmp_path):
+    """The correct PowerCenter pattern (compare first, then remember) is not the one we recognise."""
+    variables = [
+        port("v_SEQ", "LOCAL VARIABLE", "decimal", expr="IIF(v_PREV = KEY, v_SEQ + 1, 1)"),
+        port("v_PREV", "LOCAL VARIABLE", "string", expr="KEY"),
+    ]
+    rows, _, model = run(counter_export(variables, {"KEY": "ASCENDING"}).read(tmp_path), "OUT", {"events": ROWS_TO_COUNT})
+    assert {seq for _, seq in rows} == {1}  # NULL = KEY is not TRUE, so the IIF always gives 1
+    assert "__groups" not in model.sql
+    assert [w.message for w in model.warnings] == [
+        "v_SEQ reads v_PREV from the previous row; not translated, it is NULL in the SQL",
+        "v_SEQ reads v_SEQ from the previous row; not translated, it is NULL in the SQL",
+    ]
+
+
+def test_counter_after_a_distinct_sorter_is_unsupported(tmp_path):
+    x = counter_export(SAMPLE_COUNTER, {"KEY": "ASCENDING"}, {"Distinct": "YES"})
+    repo = x.read(tmp_path)
+    with pytest.raises(Unsupported, match="a counter after the distinct sorter SRT"):
+        generate_model(repo, repo.mappings[0], "OUT", PLAIN)
 
 
 def test_integer_targets_round_half_away_from_zero(tmp_path):
@@ -711,6 +822,7 @@ def test_sample_models_run_on_seeds(sample_repo, seeded):
         ("m_FL_JS_MARTS_CORE", "SUPPLIES"),
         ("m_FL_JS_MARTS_CORE", "ORDER_ITEMS"),  # 2 joins, supplies aggregated per product, master outer
         ("m_FL_JS_MARTS_CORE", "CUSTOMERS"),  # orders aggregated per customer, master outer
+        ("m_FL_JS_MARTS_CORE", "ORDERS"),  # items aggregated per order, master outer, counter after a sorter
     ]:
         model = generate_model(sample_repo, sample_repo.mapping(mapping), target, PLAIN)
         con.execute(f"create table {model.name} as {model.sql}")
@@ -731,6 +843,7 @@ def test_sample_models_run_on_seeds(sample_repo, seeded):
         # every product has supplies and sells, so the reversed outer join gives the intended rows (analysis §4.2)
         "order_items": 90900,
         "customers": 935,  # every customer has an order (analysis §4.4)
+        "orders": 61465,  # items_agg LEFT JOIN orders drops the 483 orders with no items (analysis §4.3)
     }
     assert warnings == {
         "stg_customers": [],
@@ -753,6 +866,7 @@ def test_sample_models_run_on_seeds(sample_repo, seeded):
         "supplies": [],
         "order_items": [],
         "customers": [],
+        "orders": [],
     }
     # The XML wires dollars into PRODUCT_PRICE_CENTS and cents into PRODUCT_PRICE; kept literally.
     price = con.sql("select product_price, product_price_cents, is_food_item from stg_products where product_id = 'JAF-001'")
@@ -795,3 +909,16 @@ def test_sample_models_run_on_seeds(sample_repo, seeded):
     }
     # no order lost on the way: lifetime spend over all customers = raw order_total
     assert con.sql("select sum(lifetime_spend) = (select sum(order_total) from raw_orders) from customers").fetchall() == [(True,)]
+
+    # CUSTOMER_ORDER_NUMBER, the same customer. v_PREV_CUSTOMER_ID is set before the comparison, so the
+    # counter never resets: one count over all orders, in SRT_BY_CUSTOMER's order (customer id, day,
+    # order id). Worked out in Python from the raw CSVs: 34,002 orders with items belong to customers
+    # whose id sorts first, so this customer's 3 orders are 34,003-34,005 (jaffle-shop: 1-3).
+    numbers = con.sql(
+        "select ordered_at_day, customer_order_number from orders "
+        "where customer_id = '848bb1e9-3367-4758-8f73-e886fadfadab' order by ordered_at_day"
+    )
+    assert numbers.fetchall() == [(datetime(2025, 6, 16), 34003), (datetime(2025, 6, 19), 34004), (datetime(2025, 6, 20), 34005)]
+    assert con.sql("select min(customer_order_number), max(customer_order_number), count(distinct customer_order_number) from orders").fetchall() == [
+        (1, 61465, 61465)
+    ]

@@ -1,7 +1,7 @@
 """Generate one dbt model (a CTE chain) per target instance (design §2).
 
-Supported so far: Source Qualifier, Expression, Joiner, Sorter, Router, Union, Aggregator, and
-the final select into the target.
+Supported so far: Source Qualifier, Expression (incl. the counter pattern after a Sorter),
+Joiner, Sorter, Router, Union, Aggregator, and the final select into the target.
 Any other transformation on the way to the target raises Unsupported; the caller stubs
 the model (design §5).
 
@@ -99,6 +99,16 @@ class _ModelBuilder:
         if inst is None or inst.kind != "target":
             raise ValueError(f"{self.m.name}: {target} is not a target instance")
         self.members = self._ancestors(target) | {target}
+        # Sorters read by a counter (design §3) number their rows in sort order.
+        self.sequenced: set[str] = set()
+        for name in self.members:
+            i = self.m.instances[name]
+            if i.transformation_type == "Expression" and any(
+                _counter_condition(v) for v in self.m.transformation_of(name).ports if v.is_variable
+            ):
+                ups = {c.from_instance for c in self.incoming[name]}
+                if len(ups) == 1 and self.m.instances[next(iter(ups))].transformation_type == "Sorter":
+                    self.sequenced |= ups
 
         ctes: list[tuple[str, str]] = []
         for name in self._topological(self.members):
@@ -110,7 +120,7 @@ class _ModelBuilder:
             if i.transformation_type == "Source Qualifier":
                 ctes.append((name, self._source_qualifier(i)))
             elif i.transformation_type == "Expression":
-                ctes.append((name, self._expression(i)))
+                ctes.extend(self._expression(i))  # plus one for counter groups, if any
             elif i.transformation_type == "Joiner":
                 ctes.append((name, self._joiner(i)))
             elif i.transformation_type == "Sorter":
@@ -174,7 +184,9 @@ class _ModelBuilder:
             raise Unsupported(f"{inst.name} reads from several instances: {sorted(ctes)}")
         return ctes.pop()
 
-    def _inputs(self, inst: Instance, t: Transformation, up: str, connectors: list[Connector]) -> tuple[dict[str, str], list[str]]:
+    def _inputs(
+        self, inst: Instance, t: Transformation, up: str, connectors: list[Connector], *, warn: bool = True
+    ) -> tuple[dict[str, str], list[str]]:
         """Input port values read from CTE `up`, with input-side defaults applied
         (design §2, "Port default values"). Returns {PORT: sql} and the where-filters."""
         wired = {c.to_port.upper(): c.from_port for c in connectors}
@@ -187,7 +199,8 @@ class _ModelBuilder:
             default = _parse_default(p.default_value)
             if isinstance(default, Call) and default.name == "ERROR":
                 filters.append(f"{value} is not null")
-                self._warn(inst, f"rows with a NULL {p.name} are skipped (input default ERROR); PowerCenter logs them as errors")
+                if warn:
+                    self._warn(inst, f"rows with a NULL {p.name} are skipped (input default ERROR); PowerCenter logs them as errors")
             elif isinstance(default, Call) and default.name == "ABORT":
                 raise Unsupported(f"ABORT default on {inst.name}.{p.name}")
             elif default is not None:
@@ -200,7 +213,9 @@ class _ModelBuilder:
         return {c.from_port.upper() for c in self.outgoing[inst.name] if c.to_instance in self.members}
 
     def _warn(self, inst: Instance, message: str) -> None:
-        self.warnings.append(Finding(self.m.name, inst.name, message))
+        finding = Finding(self.m.name, inst.name, message)
+        if finding not in self.warnings:  # an expression can be rendered twice (counter groups)
+            self.warnings.append(finding)
 
     # ------------------------------------------------------------ source qualifier
 
@@ -231,40 +246,37 @@ class _ModelBuilder:
 
     # ------------------------------------------------------------ expression
 
-    def _expression(self, inst: Instance) -> str:
+    def _expression(self, inst: Instance) -> list[tuple[str, str]]:
         t = self.m.transformation_of(inst.name)
         up = self._from(inst, self.incoming[inst.name])
         inputs, filters = self._inputs(inst, t, up, self.incoming[inst.name])
-
-        # Variables: evaluated in port order. An earlier variable is the current row's value,
-        # so it's inlined; the variable itself or a later one is the previous row's value.
         variables = [p for p in t.ports if p.is_variable]
-        position = {p.name.upper(): i for i, p in enumerate(variables)}
-        rendered: dict[str, str] = {}
+        ctes: list[tuple[str, str]] = []
 
-        def resolve(name: str, at: int | None) -> str:  # at: index of the variable being evaluated
-            key = name.upper()
-            if key in inputs:
-                return inputs[key]
-            if key in position:
-                j = position[key]
-                if at is not None and j >= at:
-                    self._warn(
-                        inst,
-                        f"{variables[at].name} reads {variables[j].name} from the previous row; "
-                        "not translated, it is NULL in the SQL",
-                    )
-                    return f"null /* TODO(pwc2dbt): previous-row value of {variables[j].name} */"
-                if key not in rendered:
-                    v = variables[j]
-                    if not v.expression:
-                        raise Unsupported(f"variable port {inst.name}.{v.name} has no expression")
-                    rendered[key] = self._sql(inst, parse(v.expression), lambda n: resolve(n, j))
-                return rendered[key]
-            if t.has_port(name):
-                raise Unsupported(f"{inst.name}: an expression reads output port {name}")
-            raise Unsupported(f"{inst.name}: expression refers to unknown port {name}")
+        # Counters `v = IIF(c, v + 1, 1)` right after a Sorter (design §3): a CTE in front numbers
+        # the groups (a new group wherever c isn't TRUE), then v = row_number() within its group.
+        counters: dict[str, str] = {}
+        if self._upstream_instance(inst) in self.sequenced:
+            groups = []
+            for j, v in enumerate(variables):
+                condition = _counter_condition(v)
+                if condition is None:
+                    continue
+                try:
+                    c = self._sql(inst, condition, self._variables(inst, variables, inputs, strict=True).bind(j))
+                except _PreviousRow:  # c itself reads the previous row: not this pattern
+                    continue
+                grp = f"pwc2dbt_grp_{v.name.lower()}"
+                groups.append(f"sum(case when {c} then 0 else 1 end) over (order by {up}.{_SEQ} {_UPTO_HERE}) as {grp}")
+                counters[v.name.upper()] = grp
+            if groups:
+                name = f"{inst.name}__groups"
+                ctes.append((name, _select([f"{up}.*", *groups], up, where=filters)))
+                up, filters = ident(name), []
+                inputs, _ = self._inputs(inst, t, up, self.incoming[inst.name], warn=False)
+                counters = {k: f"row_number() over (partition by {up}.{g} order by {up}.{_SEQ})" for k, g in counters.items()}
 
+        resolve = self._variables(inst, variables, inputs, fixed=counters)
         needed = self._needed_outputs(inst)
         columns = []
         for p in t.ports:
@@ -273,11 +285,21 @@ class _ModelBuilder:
             if p.is_input:  # input/output: passes the input value through
                 sql = inputs[p.name.upper()]
             elif p.expression:
-                sql = self._sql(inst, parse(p.expression), lambda n: resolve(n, None))
+                sql = self._sql(inst, parse(p.expression), resolve.bind(None))
             else:
                 sql = "null"
             columns.append(_alias(sql, p.name))
-        return _select(columns, up, where=filters)
+        ctes.append((inst.name, _select(columns, up, where=filters)))
+        return ctes
+
+    def _variables(
+        self, inst: Instance, variables: list[Port], inputs: dict[str, str], *, fixed: dict[str, str] | None = None, strict: bool = False
+    ) -> _Variables:
+        return _Variables(self, inst, variables, inputs, dict(fixed or {}), strict)
+
+    def _upstream_instance(self, inst: Instance) -> str | None:
+        ups = {c.from_instance for c in self.incoming[inst.name]}
+        return ups.pop() if len(ups) == 1 else None
 
     # ------------------------------------------------------------ joiner
 
@@ -363,7 +385,32 @@ class _ModelBuilder:
             for p in t.ports
             if p.is_output and (distinct or p.name.upper() in needed)
         ]
+        if inst.name in self.sequenced:  # a counter downstream needs the row order
+            if distinct:
+                raise Unsupported(f"a counter after the distinct sorter {inst.name}")
+            columns.append(f"row_number() over (order by {', '.join(self._sort_keys(inst, t, inputs))}) as {_SEQ}")
         return _select(columns, up, where=filters, distinct=" distinct" if distinct else "")
+
+    def _sort_keys(self, inst: Instance, t: Transformation, inputs: dict[str, str]) -> list[str]:
+        """ORDER BY items for the sorter's keys, in port order. Case Sensitive = NO sorts string keys
+        by lower(k), then k so that case variants still come out in a fixed order. The NULL order
+        follows Null Treated Low and is always written out. The session sort order is Binary, which
+        is DuckDB's default collation."""
+        nulls_low = t.attributes.get("Null Treated Low", "NO") == "YES"
+        lower = t.attributes.get("Case Sensitive", "YES") == "NO"
+        keys = []
+        for p in t.ports:
+            if not p.is_sort_key:
+                continue
+            asc = p.sort_direction.upper() != "DESCENDING"
+            order = ("asc" if asc else "desc") + (" nulls first" if nulls_low == asc else " nulls last")
+            k = inputs[p.name.upper()]
+            if lower and p.datatype == "string":
+                keys.append(f"lower({k}) {order}")
+            keys.append(f"{k} {order}")
+        if not keys:
+            raise Unsupported(f"sorter {inst.name} has no sort keys")
+        return keys
 
     # ------------------------------------------------------------ router
 
@@ -523,6 +570,82 @@ class _ModelBuilder:
         """Whether a wired value may have a fraction: its port is decimal or double."""
         t = self.m.transformation_of(instance)
         return t.port(port).datatype.lower() in ("decimal", "double", "real")
+
+
+# ---------------------------------------------------------------- variables
+
+_SEQ = "pwc2dbt_seq"  # a sorter's row number, in sort order
+_UPTO_HERE = "rows between unbounded preceding and current row"
+
+
+class _PreviousRow(Exception):
+    pass
+
+
+@dataclass
+class _Variables:
+    """Variable ports of one Expression, evaluated in port order (design §3). A reference to an
+    earlier variable is the current row's value, so it is inlined; to itself or a later one, it is
+    the previous row's value: NULL with a TODO and a warning, or _PreviousRow when strict.
+    `fixed` gives variables already translated (counters)."""
+
+    builder: _ModelBuilder
+    inst: Instance
+    variables: list[Port]
+    inputs: dict[str, str]
+    rendered: dict[str, str]
+    strict: bool
+
+    def bind(self, at: int | None) -> Callable[[str], str]:
+        """Resolver for an expression of variable number `at` (None: an output port)."""
+        return lambda name: self.resolve(name, at)
+
+    def resolve(self, name: str, at: int | None) -> str:
+        key = name.upper()
+        if key in self.inputs:
+            return self.inputs[key]
+        position = {p.name.upper(): i for i, p in enumerate(self.variables)}
+        if key in position:
+            j = position[key]
+            if at is not None and j >= at:
+                if self.strict:
+                    raise _PreviousRow(name)
+                at_name, name = self.variables[at].name, self.variables[j].name
+                self.builder._warn(self.inst, f"{at_name} reads {name} from the previous row; not translated, it is NULL in the SQL")
+                return f"null /* TODO(pwc2dbt): previous-row value of {name} */"
+            if key not in self.rendered:
+                v = self.variables[j]
+                if not v.expression:
+                    raise Unsupported(f"variable port {self.inst.name}.{v.name} has no expression")
+                self.rendered[key] = self.builder._sql(self.inst, parse(v.expression), self.bind(j))
+            return self.rendered[key]
+        t = self.builder.m.transformation_of(self.inst.name)
+        if t.has_port(name):
+            raise Unsupported(f"{self.inst.name}: an expression reads output port {name}")
+        raise Unsupported(f"{self.inst.name}: expression refers to unknown port {name}")
+
+
+def _counter_condition(v: Port) -> Node | None:
+    """c, if variable v is `IIF(c, v + 1, 1)` (or `1 + v`)."""
+    if not v.expression:
+        return None
+    try:
+        node = parse(v.expression)
+    except Unsupported:
+        return None
+
+    def is_one(n: Node) -> bool:
+        return isinstance(n, Literal) and n.kind == "number" and n.value == "1"
+
+    def is_self(n: Node) -> bool:
+        return isinstance(n, Ref) and n.name.upper() == v.name.upper()
+
+    match node:
+        case Call(name="IIF", args=(c, Binary(op="+", left=a, right=b), last)) if is_one(last) and (
+            (is_self(a) and is_one(b)) or (is_one(a) and is_self(b))
+        ):
+            return c
+    return None
 
 
 # ---------------------------------------------------------------- helpers
