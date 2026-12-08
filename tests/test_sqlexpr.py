@@ -107,6 +107,39 @@ def test_unsupported(text, message):
         sql(text)
 
 
+# ------------------------------------------------------------ warnings
+
+
+@pytest.mark.parametrize(
+    "text, warned",
+    [
+        ("TO_DATE(s, 'DD-MM-YY')", "YY in 'DD-MM-YY'"),
+        ("TO_DATE(s, 'mm/dd/rr')", "RR in 'mm/dd/rr'"),
+        ("TO_DATE(TO_CHAR(ORDERED_AT, 'DD-MM-YY'), 'DD-MM-YY')", "YY in 'DD-MM-YY'"),  # from the sample
+        ("TO_DATE(s, 'DD-MM-YYYY')", None),
+        ("TO_CHAR(d, 'DD-MM-YY')", None),  # formatting: YY and RR both print the last two digits, like %y
+        ("TO_CHAR(d, 'RR')", None),
+    ],
+)
+def test_two_digit_year_warning(text, warned):
+    found: list[str] = []
+    sql(text, warnings=found)
+    if warned is None:
+        assert found == []
+    else:
+        assert len(found) == 1 and warned in found[0] and "two-digit year" in found[0]
+
+
+def test_warnings_are_optional():
+    assert sql("TO_DATE(s, 'YY')") == "strptime(s, '%y')"
+
+
+def test_duckdb_two_digit_year_pivot():
+    """Why we warn: DuckDB's %y pivots at 69, unlike PowerCenter's YY (current century) or RR."""
+    years = {y: evaluate(f"TO_DATE('01-01-{y}', 'DD-MM-YY')").year for y in ("16", "55", "68", "69", "75")}
+    assert years == {"16": 2016, "55": 2055, "68": 2068, "69": 1969, "75": 1975}
+
+
 # ------------------------------------------------------------ dbt vars
 
 

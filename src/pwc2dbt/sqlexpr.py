@@ -17,6 +17,10 @@ Known differences, not handled here:
   returns inf for `/` and fails the query for `%`. Every division in the sample export divides
   by 100 or is guarded with IIF(x = 0, 0, ...).
 - TO_DATE on non-matching text: PowerCenter skips the row; strptime fails the query.
+- Two-digit years in TO_DATE: PowerCenter puts YY in the current century and RR in a 50-year
+  window around the current year, both relative to when the session runs. DuckDB's %y maps
+  00-68 to 20xx and 69-99 to 19xx. Not matched; it gets a warning. (TO_CHAR is unaffected: YY
+  and RR both print the last two digits, the same as %y.)
 """
 
 from __future__ import annotations
@@ -61,14 +65,16 @@ def to_sql(
     *,
     ref: Callable[[str], str] = ident,
     param: Callable[[str], str] = _no_params,
+    warnings: list[str] | None = None,
 ) -> str:
     """DuckDB SQL for an expression AST.
 
     `ref` renders a port reference (sqlgen uses it to inline variable ports) and
     `param` renders a `$$NAME` (sqlgen passes dbt_var; tests pass a literal).
+    Translations that are close but not exact append a message to `warnings`, if given.
     Raises Unsupported for anything without a faithful translation.
     """
-    return _Emitter(ref, param).emit(node)
+    return _Emitter(ref, param, warnings if warnings is not None else []).emit(node)
 
 
 # ---------------------------------------------------------------- emitter
@@ -98,8 +104,8 @@ _DIFF_MICROS = {
 
 
 class _Emitter:
-    def __init__(self, ref: Callable[[str], str], param: Callable[[str], str]):
-        self.ref, self.param = ref, param
+    def __init__(self, ref: Callable[[str], str], param: Callable[[str], str], warnings: list[str]):
+        self.ref, self.param, self.warnings = ref, param, warnings
 
     def emit(self, node: Node) -> str:
         match node:
@@ -174,7 +180,14 @@ class _Emitter:
 
         if name == "TO_DATE":
             _arity(c, 2, 2, "TO_DATE without a format uses the session's date format, which isn't in the export")
-            return f"strptime({e(args[0])}, {quote(strftime_format(_string_arg(c, 1)))})"
+            fmt = _string_arg(c, 1)
+            two_digit = [el for el, _ in _scan_format(fmt) if el in ("YY", "RR")]
+            if two_digit:
+                self.warnings.append(
+                    f"TO_DATE with a two-digit year ({two_digit[0]} in {fmt!r}): PowerCenter picks the century "
+                    "relative to the year the session runs; DuckDB maps 00-68 to 20xx and 69-99 to 19xx"
+                )
+            return f"strptime({e(args[0])}, {quote(strftime_format(fmt))})"
 
         if name in _AGGREGATES:
             _arity(c, 1, 2)  # optional second argument: a filter condition
@@ -230,28 +243,34 @@ _FORMAT_CODES = sorted(
 
 def strftime_format(fmt: str) -> str:
     """A PowerCenter date format string as a DuckDB strftime/strptime format."""
-    out, i, upper = [], 0, fmt.upper()
+    return "".join(code for _, code in _scan_format(fmt))
+
+
+def _scan_format(fmt: str) -> list[tuple[str | None, str]]:
+    """Split a format into (PowerCenter element or None for literal text, strftime code)."""
+    out: list[tuple[str | None, str]] = []
+    i, upper = 0, fmt.upper()
     while i < len(fmt):
         if fmt[i] == '"':  # quoted literal text
             end = fmt.find('"', i + 1)
             if end < 0:
                 raise Unsupported(f"unterminated quote in date format {fmt!r}")
-            out.append(fmt[i + 1 : end].replace("%", "%%"))
+            out.append((None, fmt[i + 1 : end].replace("%", "%%")))
             i = end + 1
             continue
         if upper.startswith("SSSSS", i):  # seconds since midnight
             raise Unsupported(f"date format element SSSSS in {fmt!r} is not supported")
         for element, code in _FORMAT_CODES:
             if upper.startswith(element, i):
-                out.append(code)
+                out.append((element, code))
                 i += len(element)
                 break
         else:
             if fmt[i].isalnum():
                 raise Unsupported(f"date format element at {fmt[i:]!r} in {fmt!r} is not supported")
-            out.append("%%" if fmt[i] == "%" else fmt[i])
+            out.append((None, "%%" if fmt[i] == "%" else fmt[i]))
             i += 1
-    return "".join(out)
+    return out
 
 
 # ---------------------------------------------------------------- parameters

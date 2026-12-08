@@ -49,6 +49,7 @@ These run on the IR. Each prints `WARN [mapping/instance] …` and is collected 
 - **Swapped wires:** a connector `A.x → B.y` where `A` also has an output port named `y`. This catches swaps and rotations, but not legitimate renames like `ID → CUSTOMER_ID`.
 - **Overwritten variable:** a variable reads an earlier variable `v = P` and also reads `P` itself, so the comparison is always true. Also any previous-row pattern (§3).
 - **Skipped NULLs:** an input default of `ERROR` drops rows with a NULL in that column. PowerCenter reports these as errors; the converted SQL drops them silently. In the sample this applies to `EXP_LOCATIONS.TAX_RATE` and `EXP_ORDER_ITEMS.ORDER_ID`.
+- **Two-digit years:** a `TO_DATE` format with `YY` or `RR`. PowerCenter picks the century relative to the year the session runs; DuckDB's `%y` uses a fixed pivot (00–68 → 20xx).
 - Informational: unconnected router groups, an unused parameter file, Command tasks we skip.
 
 ## 5. What isn't supported
