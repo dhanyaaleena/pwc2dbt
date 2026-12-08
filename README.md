@@ -4,6 +4,7 @@ Converts an Informatica PowerCenter mapping export (XML) into a dbt project for 
 
 - [docs/mapping-analysis.md](docs/mapping-analysis.md): what the sample export (`flowline-pwc-demo`) contains
 - [docs/design.md](docs/design.md): how the converter works
+- [docs/jaffle-comparison.md](docs/jaffle-comparison.md): our staging + core output vs jaffle-shop, and what in the XML causes each difference
 
 ## Setup
 
@@ -26,3 +27,18 @@ This clones `flowline-pwc-demo` (the XML), `jaffle-shop` (the seeds and comparis
 ```bash
 .venv/bin/pwc2dbt convert path/to/export.xml --out out/
 ```
+
+This writes the models, `sources.yml`, `dbt_project.yml`, a DuckDB profile and `conversion_report.md`. To run it on the jaffle-shop data, copy `reference/jaffle-shop/seeds/jaffle-data/raw_*.csv` into `out/seeds/`, then (dbt-duckdb comes with the `validate` extra):
+
+```bash
+cd out && ../.venv/bin/dbt seed --profiles-dir . && ../.venv/bin/dbt build --profiles-dir .
+```
+
+## Comparing with jaffle-shop
+
+```bash
+.venv/bin/pip install -e '.[dev,validate]'
+.venv/bin/python scripts/compare_jaffle.py
+```
+
+Builds both projects under `out/compare/` and rewrites `docs/jaffle-comparison.md`. It exits 1 if a difference has no explanation in the script's `CAUSES`.
