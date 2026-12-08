@@ -1,6 +1,8 @@
 """sqlgen: small exports built in code, converted, and run in DuckDB."""
 
 import re
+from datetime import datetime
+from decimal import Decimal
 
 import pytest
 from seeds import SEEDS, load_sources
@@ -321,6 +323,106 @@ def test_unsupported_join_conditions(tmp_path, condition, message):
         generate_model(repo, repo.mappings[0], "OUT", PLAIN)
 
 
+# ------------------------------------------------------------ sorter, router, union
+
+NUM_ROWS = {"nums": "select * from (values (1, 12), (2, 7), (3, 1), (4, null)) t(id, x)"}
+
+
+def router_union_export(default_connected: bool) -> Export:
+    """SQ -> SRT -> RTR (G_BIG: X >= 10, G_MID: X >= 5, DEFAULT1) -> UN -> OUT.
+
+    X = 12 matches both groups, X = 1 matches neither, X = NULL makes both conditions NULL."""
+    x = Export()
+    x.source("NUMS", [("ID", "number(p,s)", 9, 0), ("X", "number(p,s)", 9, 0)])
+    x.source_qualifier("SQ_NUMS", "NUMS")
+    x.transformation("SRT_NUMS", "Sorter", [port("ID", "INPUT/OUTPUT", "decimal"), port("X", "INPUT/OUTPUT", "decimal")], {"Distinct": "NO"})
+    x.connect("SQ_NUMS", "SRT_NUMS", ["ID", "X"])
+    x.transformation(
+        "RTR",
+        "Router",
+        [
+            port("ID", "INPUT", "decimal", group="INPUT"),
+            port("X", "INPUT", "decimal", group="INPUT"),
+            *[
+                port(f"{name}{n}", "OUTPUT", "decimal", group=group, ref_field=name)
+                for n, group in ((1, "G_BIG"), (2, "G_MID"), (3, "DEFAULT1"))
+                for name in ("ID", "X")
+            ],
+        ],
+        groups=[("INPUT", "INPUT", None), ("G_BIG", "OUTPUT", "X >= 10"), ("G_MID", "OUTPUT", "X >= 5\r\n"), ("DEFAULT1", "OUTPUT/DEFAULT", None)],
+    )
+    x.connect("SRT_NUMS", "RTR", ["ID", "X"])
+    branches = ("BIG", "MID", "DEF")
+    x.transformation(
+        "UN",
+        "Custom Transformation",
+        [port("ID", "OUTPUT", "decimal", group="OUTPUT"), port("X", "OUTPUT", "decimal", group="OUTPUT")]
+        + [port(f"{name}_{b}", "INPUT", "decimal", group=b) for b in branches for name in ("ID", "X")],
+        {"Module Identifier": "pmuniontrans"},
+        groups=[("OUTPUT", "OUTPUT", None)] + [(b, "INPUT", None) for b in branches],
+        dependencies=[(f"{name}_{b}", name) for b in branches for name in ("ID", "X")],
+    )
+    x.connect("RTR", "UN", {"ID1": "ID_BIG", "X1": "X_BIG", "ID2": "ID_MID", "X2": "X_MID"})
+    if default_connected:
+        x.connect("RTR", "UN", {"ID3": "ID_DEF", "X3": "X_DEF"})
+    x.target("OUT", [("ID", "number(p,s)", 9, 0), ("X", "number(p,s)", 9, 0)])
+    x.connect("UN", "OUT", ["ID", "X"])
+    return x
+
+
+def test_row_matching_two_groups_comes_out_twice(tmp_path):
+    rows, _, _ = run(router_union_export(default_connected=False).read(tmp_path), "OUT", NUM_ROWS)
+    assert rows == [(1, 12), (1, 12), (2, 7)]
+
+
+def test_unconnected_default_group_drops_rows(tmp_path):
+    rows, _, model = run(router_union_export(default_connected=False).read(tmp_path), "OUT", NUM_ROWS)
+    ids = [r[0] for r in rows]
+    assert 3 not in ids  # matched no group, and the default group goes nowhere
+    assert 4 not in ids  # NULL condition: not TRUE for any group, so it goes nowhere either
+    assert "rtr__default1" not in model.sql
+    assert [str(w) for w in model.warnings] == ["WARN [m_test/RTR] group DEFAULT1 is not connected; its rows are dropped"]
+
+
+def test_connected_default_group_gets_unmatched_and_null_rows(tmp_path):
+    rows, _, model = run(router_union_export(default_connected=True).read(tmp_path), "OUT", NUM_ROWS)
+    assert rows == [(1, 12), (1, 12), (2, 7), (3, 1), (4, None)]  # the NULL row goes to default only, once
+    assert cte(model.sql, "rtr__g_big").rstrip().endswith("where (srt_nums.x >= 10)")
+    assert cte(model.sql, "rtr__default1").rstrip().endswith(
+        "where not (coalesce((srt_nums.x >= 10), false) or coalesce((srt_nums.x >= 5), false))"
+    )
+    assert model.warnings == []
+
+
+def test_union_maps_inputs_by_field_dependency(tmp_path):
+    _, _, model = run(router_union_export(default_connected=True).read(tmp_path), "OUT", NUM_ROWS)
+    union = cte(model.sql, "un")
+    assert union.count("union all") == 2
+    assert "rtr__g_mid.id2 as id,\n        rtr__g_mid.x2 as x\n    from rtr__g_mid" in union
+
+
+def test_sorter_passes_rows_through_and_distinct_compares_all_ports(tmp_path):
+    def export(distinct: str) -> Export:
+        x = customers_export()
+        x.transformation(
+            "SRT",
+            "Sorter",
+            [port("ID", "INPUT/OUTPUT", "decimal"), port("NAME", "INPUT/OUTPUT", "string"), port("BALANCE", "INPUT/OUTPUT", "decimal")],
+            {"Distinct": distinct},
+        )
+        x.connect("SQ_CUSTOMERS", "SRT", ["ID", "NAME", "BALANCE"])
+        x.target("NAMES", [("NAME", "varchar2", 50, 0)])
+        x.connect("SRT", "NAMES", ["NAME"])
+        return x
+
+    dupes = {"customers": CUSTOMER_ROWS + " union all select 1, 'ann', 150 union all select 9, 'ann', 1"}
+    rows, _, _ = run(export("NO").read(tmp_path), "NAMES", dupes)
+    assert rows == [("ann",), ("ann",), ("ann",), ("bob",), ("cy",)]
+    rows, _, model = run(export("YES").read(tmp_path), "NAMES", dupes)
+    assert rows == [("ann",), ("ann",), ("bob",), ("cy",)]  # (1, ann, 150) twice -> once; (9, ann, 1) differs
+    assert "select distinct" in cte(model.sql, "srt")
+
+
 # ------------------------------------------------------------ input defaults
 
 
@@ -477,6 +579,8 @@ def test_sample_models_run_on_seeds(sample_repo, seeded):
         ("m_FL_JS_STAGING_FULL", "STG_ORDER_ITEMS"),
         ("m_FL_JS_STAGING_FULL", "STG_PRODUCTS"),
         ("m_FL_JS_STAGING_FULL", "STG_SUPPLIES"),  # Normal join to products on SKU
+        ("m_FL_JS_STAGING_FULL", "STG_LOCATIONS"),  # router -> 3 sorters/renames -> union
+        ("m_FL_JS_STAGING_FULL", "STG_ORDERS"),  # sorter, swapped wires
         ("m_FL_JS_MARTS_CORE", "PRODUCTS"),  # reads the STG_* tables built just above
         ("m_FL_JS_MARTS_CORE", "SUPPLIES"),
     ]:
@@ -492,6 +596,8 @@ def test_sample_models_run_on_seeds(sample_repo, seeded):
         "stg_order_items": 90900,
         "stg_products": 10,
         "stg_supplies": 65,  # every supply's SKU is a product, so the join drops nothing (analysis §3.5)
+        "stg_locations": 6,
+        "stg_orders": 61948,  # = raw_orders
         "products": 10,
         "supplies": 65,
     }
@@ -503,6 +609,15 @@ def test_sample_models_run_on_seeds(sample_repo, seeded):
         ],
         "stg_products": [],
         "stg_supplies": [],
+        "stg_locations": [
+            "WARN [m_FL_JS_STAGING_FULL/EXP_LOCATIONS] rows with a NULL TAX_RATE are skipped "
+            "(input default ERROR); PowerCenter logs them as errors",
+            "WARN [m_FL_JS_STAGING_FULL/RTR_REGION] group DEFAULT1 is not connected; its rows are dropped",
+        ],
+        "stg_orders": [
+            "WARN [m_FL_JS_STAGING_FULL/EXP_ORDERS] TO_DATE with a two-digit year (YY in 'DD-MM-YY'): PowerCenter "
+            "picks the century relative to the year the session runs; DuckDB maps 00-68 to 20xx and 69-99 to 19xx"
+        ],
         "products": [],
         "supplies": [],
     }
@@ -511,3 +626,21 @@ def test_sample_models_run_on_seeds(sample_repo, seeded):
     assert price.fetchall() == [(1100, 11, 1)]
     # end to end, the IS_PERISHABLE trap: 'True'/'False' compared with 'Y'/'1'
     assert con.sql("select sum(is_perishable) from stg_supplies").fetchall() == [(0,)]
+    # every store's tax rate is under 0.09, so every location is AMER (analysis §3.3)
+    assert con.sql("select region, count(*) from stg_locations group by all").fetchall() == [("AMER", 6)]
+
+    # One order traced by hand through EXP_ORDERS, the swapped SRT_ORDERS -> STG_ORDERS wires and
+    # the target types. Raw: subtotal 7500, tax_paid 450, order_total 7950.00 (cents), 2024-11-20 13:55.
+    order = con.sql(
+        "select * exclude (order_id, customer_id, location_id) from stg_orders "
+        "where order_id = '3c5c3bc9-30dd-4305-94ca-aaff23fef5c6'"
+    )
+    assert dict(zip(order.columns, order.fetchall()[0])) == {
+        "ordered_at_day": datetime(2024, 11, 20),  # TO_CHAR 'DD-MM-YY' -> '20-11-24' -> TO_DATE -> midnight
+        "subtotal_cents": 75,  # SUBTOTAL = 7500/100 dollars, wired into the cents column
+        "tax_paid_cents": 5,  # 450/100 = 4.5 into NUMBER(15,0): half away from zero (half-even would be 4)
+        "order_total_cents": Decimal("79.50"),
+        "subtotal": 7500,  # the *_CENTS values, wired into the plain columns
+        "tax_paid": 450,
+        "order_total": Decimal("7950.00"),
+    }

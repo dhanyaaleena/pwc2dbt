@@ -1,6 +1,7 @@
 """Generate one dbt model (a CTE chain) per target instance (design §2).
 
-Supported so far: Source Qualifier, Expression, Joiner, and the final select into the target.
+Supported so far: Source Qualifier, Expression, Joiner, Sorter, Router, Union, and the final
+select into the target.
 Any other transformation on the way to the target raises Unsupported; the caller stubs
 the model (design §5).
 
@@ -19,7 +20,7 @@ from dataclasses import dataclass, field
 from pwc2dbt.checks import Finding
 from pwc2dbt.expr import Binary, Call, Literal, Node, Ref, dump, parse
 from pwc2dbt.expr import Unsupported as Unsupported  # re-exported for callers
-from pwc2dbt.ir import Column, Connector, Instance, Mapping, Parameter, Port, Repository, Table
+from pwc2dbt.ir import Column, Connector, Instance, Mapping, Parameter, Port, Repository, Table, Transformation
 from pwc2dbt.sqlexpr import dbt_var, ident, quote, to_sql
 
 # ---------------------------------------------------------------- public API
@@ -112,6 +113,12 @@ class _ModelBuilder:
                 ctes.append((name, self._expression(i)))
             elif i.transformation_type == "Joiner":
                 ctes.append((name, self._joiner(i)))
+            elif i.transformation_type == "Sorter":
+                ctes.append((name, self._sorter(i)))
+            elif i.transformation_type == "Router":
+                ctes.extend(self._router(i))  # one CTE per connected output group
+            elif i.transformation_type == "Custom Transformation" and _is_union(self.m.transformation_of(name)):
+                ctes.append((name, self._union(i)))
             else:
                 raise Unsupported(f"{i.transformation_type} transformation {name} is not supported yet")
 
@@ -149,6 +156,42 @@ class _ModelBuilder:
         if len(ups) > 1:
             raise Unsupported(f"{inst.name} reads from several instances: {sorted(ups)}")
         return ups.pop()
+
+    def _cte_for(self, instance: str, port: str) -> str:
+        """The CTE holding an output port: the instance's, or for a router its group's."""
+        if self.m.instances[instance].transformation_type == "Router":
+            return ident(_group_cte(instance, self.m.transformation_of(instance).port(port).group))
+        return ident(instance)
+
+    def _from(self, inst: Instance, connectors: list[Connector]) -> str:
+        """The one CTE these connectors read from (inputs from several are unsupported)."""
+        ctes = {self._cte_for(c.from_instance, c.from_port) for c in connectors}
+        if not ctes:
+            raise Unsupported(f"{inst.name} has no connected inputs")
+        if len(ctes) > 1:
+            raise Unsupported(f"{inst.name} reads from several instances: {sorted(ctes)}")
+        return ctes.pop()
+
+    def _inputs(self, inst: Instance, t: Transformation, up: str, connectors: list[Connector]) -> tuple[dict[str, str], list[str]]:
+        """Input port values read from CTE `up`, with input-side defaults applied
+        (design §2, "Port default values"). Returns {PORT: sql} and the where-filters."""
+        wired = {c.to_port.upper(): c.from_port for c in connectors}
+        inputs: dict[str, str] = {}
+        filters: list[str] = []
+        for p in t.ports:
+            if not p.is_input:
+                continue
+            value = f"{up}.{ident(wired[p.name.upper()])}" if p.name.upper() in wired else "null"
+            default = _parse_default(p.default_value)
+            if isinstance(default, Call) and default.name == "ERROR":
+                filters.append(f"{value} is not null")
+                self._warn(inst, f"rows with a NULL {p.name} are skipped (input default ERROR); PowerCenter logs them as errors")
+            elif isinstance(default, Call) and default.name == "ABORT":
+                raise Unsupported(f"ABORT default on {inst.name}.{p.name}")
+            elif default is not None:
+                value = f"coalesce({value}, {self._sql(inst, default, _no_refs(inst, p.name))})"
+            inputs[p.name.upper()] = value
+        return inputs, filters
 
     def _needed_outputs(self, inst: Instance) -> set[str]:
         """Output ports wired into this model. Unwired outputs are left out of the SQL."""
@@ -188,25 +231,8 @@ class _ModelBuilder:
 
     def _expression(self, inst: Instance) -> str:
         t = self.m.transformation_of(inst.name)
-        up = self._single_upstream(inst)
-        wired = {c.to_port.upper(): c.from_port for c in self.incoming[inst.name]}
-
-        # Input values, with the input-side default applied (design §2, "Port default values").
-        inputs: dict[str, str] = {}
-        filters: list[str] = []
-        for p in t.ports:
-            if not p.is_input:
-                continue
-            value = f"{ident(up)}.{ident(wired[p.name.upper()])}" if p.name.upper() in wired else "null"
-            default = _parse_default(p.default_value)
-            if isinstance(default, Call) and default.name == "ERROR":
-                filters.append(f"{value} is not null")
-                self._warn(inst, f"rows with a NULL {p.name} are skipped (input default ERROR); PowerCenter logs them as errors")
-            elif isinstance(default, Call) and default.name == "ABORT":
-                raise Unsupported(f"ABORT default on {inst.name}.{p.name}")
-            elif default is not None:
-                value = f"coalesce({value}, {self._sql(inst, default, _no_refs(inst, p.name))})"
-            inputs[p.name.upper()] = value
+        up = self._from(inst, self.incoming[inst.name])
+        inputs, filters = self._inputs(inst, t, up, self.incoming[inst.name])
 
         # Variables: evaluated in port order. An earlier variable is the current row's value,
         # so it's inlined; the variable itself or a later one is the previous row's value.
@@ -249,7 +275,7 @@ class _ModelBuilder:
             else:
                 sql = "null"
             columns.append(_alias(sql, p.name))
-        return _select(columns, ident(up), where=filters)
+        return _select(columns, up, where=filters)
 
     # ------------------------------------------------------------ joiner
 
@@ -273,7 +299,7 @@ class _ModelBuilder:
         ports = {p.name.upper(): p for p in t.ports}
         sides: dict[str, set[str]] = {"master": set(), "detail": set()}
         for c in self.incoming[inst.name]:
-            sides[_side(ports[c.to_port.upper()])].add(c.from_instance)
+            sides[_side(ports[c.to_port.upper()])].add(self._cte_for(c.from_instance, c.from_port))
         for side, ups in sides.items():
             if len(ups) != 1:
                 raise Unsupported(f"{inst.name}: the {side} side must come from exactly one instance, got {sorted(ups)}")
@@ -312,13 +338,112 @@ class _ModelBuilder:
 
         left, join, right = self._JOINS[join_type]
         source = (
-            f"{ident(upstream[left])} as {left}\n"
-            f"    {join} {ident(upstream[right])} as {right}\n"
+            f"{upstream[left]} as {left}\n"
+            f"    {join} {upstream[right]} as {right}\n"
             f"        on " + "\n        and ".join(on)
         )
         needed = self._needed_outputs(inst)
         columns = [_alias(values[p.name.upper()], p.name) for p in t.ports if p.is_output and p.name.upper() in needed]
         return _select(columns, source)
+
+    # ------------------------------------------------------------ sorter
+
+    def _sorter(self, inst: Instance) -> str:
+        """A pass-through: row order only matters to a later previous-row variable, which reads the
+        sort keys (ISSORTKEY / SORTDIRECTION on the ports) itself. Distinct compares all ports."""
+        t = self.m.transformation_of(inst.name)
+        up = self._from(inst, self.incoming[inst.name])
+        inputs, filters = self._inputs(inst, t, up, self.incoming[inst.name])
+        distinct = t.attributes.get("Distinct") == "YES"
+        needed = self._needed_outputs(inst)
+        columns = [
+            _alias(inputs[p.name.upper()], p.name)
+            for p in t.ports
+            if p.is_output and (distinct or p.name.upper() in needed)
+        ]
+        return _select(columns, up, where=filters, distinct=" distinct" if distinct else "")
+
+    # ------------------------------------------------------------ router
+
+    def _router(self, inst: Instance) -> list[tuple[str, str]]:
+        """One CTE per output group wired into this model. A row goes to every group whose
+        condition is TRUE (so it can come out more than once); a NULL condition is not TRUE.
+        The default group gets the rows no condition took. Unconnected groups drop their rows."""
+        t = self.m.transformation_of(inst.name)
+        up = self._from(inst, self.incoming[inst.name])
+        inputs, filters = self._inputs(inst, t, up, self.incoming[inst.name])
+
+        def ref(name: str) -> str:
+            if name.upper() not in inputs:
+                raise Unsupported(f"{inst.name}: group condition refers to {name}, which is not an input port")
+            return inputs[name.upper()]
+
+        conditions = {}
+        for g in t.groups:
+            if g.type == "OUTPUT":
+                if not g.condition:
+                    raise Unsupported(f"{inst.name}: group {g.name} has no condition")
+                conditions[g.name] = self._sql(inst, parse(g.condition), ref)
+
+        wired_anywhere = {c.from_port.upper() for c in self.outgoing[inst.name]}
+        needed = self._needed_outputs(inst)
+        ctes = []
+        for g in t.groups:
+            if not g.type.startswith("OUTPUT"):
+                continue
+            ports = [p for p in t.ports if p.group == g.name]
+            if not any(p.name.upper() in wired_anywhere for p in ports):
+                self._warn(inst, f"group {g.name} is not connected; its rows are dropped")
+                continue
+            if g.type == "OUTPUT":
+                where = [conditions[g.name]]
+            else:  # DEFAULT
+                taken = " or ".join(f"coalesce({c}, false)" for c in conditions.values())
+                where = [f"not ({taken})"] if taken else []
+            columns = []
+            for p in ports:
+                if p.name.upper() not in needed:
+                    continue
+                if not p.ref_field or p.ref_field.upper() not in inputs:
+                    raise Unsupported(f"{inst.name}: output port {p.name} has no input REF_FIELD")
+                columns.append(_alias(inputs[p.ref_field.upper()], p.name))
+            if columns:  # wired, but maybe only into other targets' models
+                ctes.append((_group_cte(inst.name, g.name), _select(columns, up, where=filters + where)))
+        return ctes
+
+    # ------------------------------------------------------------ union
+
+    def _union(self, inst: Instance) -> str:
+        """`union all` of the input groups, in group order; FIELDDEPENDENCY says which input
+        port feeds which output port. An input group with nothing wired adds no rows."""
+        t = self.m.transformation_of(inst.name)
+        if any(p.is_input and _parse_default(p.default_value) is not None for p in t.ports):
+            raise Unsupported(f"default values on union {inst.name}")
+        group_of = {p.name.upper(): p.group for p in t.ports}
+        feeds: dict[str, dict[str, str]] = defaultdict(dict)  # OUTPUT -> {input group: INPUT}
+        for i, o in t.field_dependencies:
+            feeds[o.upper()][group_of.get(i.upper())] = i.upper()
+
+        needed = self._needed_outputs(inst)
+        outputs = [p for p in t.ports if p.is_output and p.name.upper() in needed]
+        branches = []
+        for g in t.groups:
+            if g.type != "INPUT":
+                continue
+            connectors = [c for c in self.incoming[inst.name] if group_of.get(c.to_port.upper()) == g.name]
+            if not connectors:
+                continue
+            up = self._from(inst, connectors)
+            wired = {c.to_port.upper(): c.from_port for c in connectors}
+            columns = []
+            for o in outputs:
+                source = feeds[o.name.upper()].get(g.name)
+                value = f"{up}.{ident(wired[source])}" if source in wired else "null"
+                columns.append(f"{value} as {ident(o.name)}")
+            branches.append(_select(columns, up))
+        if not branches:
+            raise Unsupported(f"{inst.name} has no connected input groups")
+        return "\n\n    union all\n\n".join(branches)
 
     def _sql(self, inst: Instance, node: Node, ref: Callable[[str], str]) -> str:
         found: list[str] = []
@@ -337,21 +462,22 @@ class _ModelBuilder:
 
     def _target_select(self, inst: Instance) -> str:
         table = self.repo.targets[inst.ref_name]
-        up = self._single_upstream(inst)
-        wired = {c.to_port: c.from_port for c in self.incoming[inst.name]}
+        up = self._from(inst, self.incoming[inst.name])
+        wired = {c.to_port: c for c in self.incoming[inst.name]}
         columns = []
         for col in table.columns:
             type_ = duckdb_type(col)
             if col.name not in wired:
                 columns.append(f"cast(null as {type_}) as {ident(col.name)}")
                 continue
-            value = f"{ident(up)}.{ident(wired[col.name])}"
-            if type_ in ("integer", "bigint") and self._fractional(up, wired[col.name]):
+            c = wired[col.name]
+            value = f"{up}.{ident(c.from_port)}"
+            if type_ in ("integer", "bigint") and self._fractional(c.from_instance, c.from_port):
                 # Oracle NUMBER(p,0) rounds half away from zero, like DuckDB's round(); a plain
                 # cast from double rounds half to even (4.5 -> 4).
                 value = f"round({value})"
             columns.append(f"cast({value} as {type_}) as {ident(col.name)}")
-        return _select(columns, ident(up), indent="    ")
+        return _select(columns, up, indent="    ")
 
     def _fractional(self, instance: str, port: str) -> bool:
         """Whether a wired value may have a fraction: its port is decimal or double."""
@@ -381,6 +507,14 @@ def _parse_default(text: str | None) -> Node | None:
         return None
     node = parse(text)
     return None if isinstance(node, Literal) and node.kind == "null" else node
+
+
+def _is_union(t: Transformation) -> bool:
+    return t.attributes.get("Module Identifier") == "pmuniontrans"
+
+
+def _group_cte(instance: str, group: str | None) -> str:
+    return f"{instance}__{group}"
 
 
 def _side(p: Port) -> str:

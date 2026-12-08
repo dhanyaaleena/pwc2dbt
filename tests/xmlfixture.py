@@ -24,7 +24,9 @@ from pwc2dbt.reader import read_export
 _PORT_TYPE = {"varchar2": "string", "number(p,s)": "decimal", "number": "decimal", "date": "date/time"}
 
 
-def port(name, port_type="INPUT/OUTPUT", datatype="string", expr=None, default=None, precision=100, scale=0) -> dict:
+def port(
+    name, port_type="INPUT/OUTPUT", datatype="string", expr=None, default=None, precision=100, scale=0, group=None, ref_field=None
+) -> dict:
     attrs = {
         "NAME": name,
         "PORTTYPE": port_type,
@@ -35,6 +37,10 @@ def port(name, port_type="INPUT/OUTPUT", datatype="string", expr=None, default=N
     }
     if expr is not None:
         attrs["EXPRESSION"] = expr
+    if group is not None:
+        attrs["GROUP"] = group
+    if ref_field is not None:
+        attrs["REF_FIELD"] = ref_field
     return attrs
 
 
@@ -59,12 +65,27 @@ class Export:
         self._fields(el, "TARGETFIELD", columns)
         self._instance(name, "TARGET", "Target Definition")
 
-    def transformation(self, name: str, type_: str, ports: list[dict], attributes: dict | None = None) -> None:
+    def transformation(
+        self,
+        name: str,
+        type_: str,
+        ports: list[dict],
+        attributes: dict | None = None,
+        groups: list[tuple[str, str, str | None]] = (),  # (name, type, condition), in order
+        dependencies: list[tuple[str, str]] = (),  # union FIELDDEPENDENCY (input, output)
+    ) -> None:
         el = ET.SubElement(self.mapping, "TRANSFORMATION", NAME=name, TYPE=type_, REUSABLE="NO")
+        for order, (group, kind, condition) in enumerate(groups, start=1):
+            attrs = {"NAME": group, "TYPE": kind, "ORDER": str(order)}
+            if condition is not None:
+                attrs["EXPRESSION"] = condition
+            ET.SubElement(el, "GROUP", attrs)
         for p in ports:
             ET.SubElement(el, "TRANSFORMFIELD", p)
         for k, v in (attributes or {}).items():
             ET.SubElement(el, "TABLEATTRIBUTE", NAME=k, VALUE=v)
+        for i, o in dependencies:
+            ET.SubElement(el, "FIELDDEPENDENCY", INPUTFIELD=i, OUTPUTFIELD=o)
         self._instance(name, "TRANSFORMATION", type_)
 
     def source_qualifier(self, name: str, source: str, attributes: dict | None = None) -> None:
