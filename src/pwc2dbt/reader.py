@@ -30,13 +30,17 @@ def read_export(xml_path: Path) -> Repository:
     if not folders:
         raise ReaderError(f"{xml_path}: no REPOSITORY/FOLDER found")
 
-    sources: dict[str, Table] = {}
+    sources: dict[tuple[str, str], Table] = {}
     targets: dict[str, Table] = {}
     reusable: dict[str, Transformation] = {}
     mapping_elems: list[ET.Element] = []
     for folder in folders:
         for el in folder.findall("SOURCE"):
-            _add_unique(sources, _table(el, "source"), "source")
+            table = _table(el, "source")
+            key = (table.dbd, table.name)
+            if key in sources:
+                raise ReaderError(f"duplicate source {table.name} in DBD {table.dbd!r}")
+            sources[key] = table
         for el in folder.findall("TARGET"):
             _add_unique(targets, _table(el, "target"), "target")
         for el in folder.findall("TRANSFORMATION"):
@@ -120,6 +124,7 @@ def _mapping(el: ET.Element, reusable: dict[str, Transformation]) -> Mapping:
             transformation_type=i.get("TRANSFORMATION_TYPE", ""),
             attributes=_attributes(i),
             associated_source=assoc.get("NAME") if assoc is not None else None,
+            dbd=i.get("DBDNAME", ""),
         )
         _add_unique(instances, inst, f"instance in {name}")
 
@@ -149,7 +154,10 @@ def _validate(repo: Repository, m: Mapping) -> None:
     ports: dict[str, set[str] | None] = {}  # None = can't check (e.g. mapplet instance)
     for inst in m.instances.values():
         if inst.kind == "source":
-            table = repo.sources.get(inst.ref_name)
+            table = repo.source_for(inst)
+            if table is None:
+                where = f"DBD {inst.dbd!r}" if inst.dbd else "any DBD (no DBDNAME on instance, and the name is missing or ambiguous)"
+                raise ReaderError(f"{m.name}: source instance {inst.name} refers to unknown source {inst.ref_name} in {where}")
         elif inst.kind == "target":
             table = repo.targets.get(inst.ref_name)
         elif inst.kind == "transformation":

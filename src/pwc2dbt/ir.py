@@ -101,6 +101,7 @@ class Instance:
     transformation_type: str  # TRANSFORMATION_TYPE, e.g. "Source Definition", "Joiner"
     attributes: dict[str, str] = field(default_factory=dict)  # instance-level TABLEATTRIBUTE, e.g. Pre SQL
     associated_source: str | None = None  # Source Qualifier -> source instance name
+    dbd: str = ""  # DBDNAME on source instances: source names are only unique per DBD
 
 
 @dataclass(frozen=True)
@@ -125,9 +126,20 @@ class Mapping:
 
 @dataclass
 class Repository:
-    sources: dict[str, Table]
-    targets: dict[str, Table]
+    sources: dict[tuple[str, str], Table]  # keyed by (DBDNAME, name): same name can exist in several DBDs
+    targets: dict[str, Table]  # targets carry no DBD in the export
     mappings: list[Mapping]
 
     def mapping(self, name: str) -> Mapping:
         return next(m for m in self.mappings if m.name == name)
+
+    def source_for(self, instance: Instance) -> Table | None:
+        """Source definition behind a source instance.
+
+        Uses (DBDNAME, name). If the instance has no DBDNAME, falls back to the name,
+        but only when exactly one source has it.
+        """
+        if instance.dbd:
+            return self.sources.get((instance.dbd, instance.ref_name))
+        matches = [t for (_, name), t in self.sources.items() if name == instance.ref_name]
+        return matches[0] if len(matches) == 1 else None

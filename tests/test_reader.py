@@ -29,7 +29,7 @@ def test_mapping_counts(sample_repo, mapping, transformations, instances, connec
 
 
 def test_table_definitions(sample_repo):
-    raw_orders = sample_repo.sources["RAW_ORDERS"]
+    raw_orders = sample_repo.sources[("XEPDB1_Oracle_32_RAW", "RAW_ORDERS")]
     assert (raw_orders.owner, raw_orders.dbd) == ("RAW", "XEPDB1_Oracle_32_RAW")
     total = raw_orders.column("ORDER_TOTAL")
     assert (total.datatype, total.precision, total.scale) == ("number(p,s)", 12, 2)
@@ -92,6 +92,7 @@ def test_instances(sample_repo):
     staging = sample_repo.mapping(STAGING)
     sq = staging.instances["SQ_RAW_ORDERS"]
     assert (sq.kind, sq.associated_source) == ("transformation", "RAW_ORDERS")
+    assert staging.instances["RAW_ORDERS"].dbd == "XEPDB1_Oracle_32_RAW"
     assert staging.instances["STG_ORDERS"].attributes["Pre SQL"] == "TRUNCATE TABLE STG.STG_ORDERS"
     # same source read twice -> two instances of one definition
     assert staging.instances["RAW_PRODUCTS1"].ref_name == "RAW_PRODUCTS"
@@ -165,3 +166,36 @@ def test_reusable_transformation_resolved(tmp_path):
 def test_broken_input_raises(tmp_path, broken, message):
     with pytest.raises(ReaderError, match=message):
         read_export(_write(tmp_path, broken))
+
+
+TWO_DBDS = """\
+<POWERMART><REPOSITORY NAME="R"><FOLDER NAME="F">
+  <SOURCE NAME="CUSTOMERS" OWNERNAME="CRM" DBDNAME="CRM_DB"><SOURCEFIELD NAME="CRM_ID" DATATYPE="varchar2"/></SOURCE>
+  <SOURCE NAME="CUSTOMERS" OWNERNAME="ERP" DBDNAME="ERP_DB"><SOURCEFIELD NAME="ERP_ID" DATATYPE="varchar2"/></SOURCE>
+  <MAPPING NAME="m">
+    <INSTANCE NAME="CUSTOMERS" TYPE="SOURCE" TRANSFORMATION_NAME="CUSTOMERS" DBDNAME="CRM_DB" TRANSFORMATION_TYPE="Source Definition"/>
+    <INSTANCE NAME="CUSTOMERS1" TYPE="SOURCE" TRANSFORMATION_NAME="CUSTOMERS" DBDNAME="ERP_DB" TRANSFORMATION_TYPE="Source Definition"/>
+  </MAPPING>
+</FOLDER></REPOSITORY></POWERMART>
+"""
+
+
+def test_same_source_name_in_two_dbds(tmp_path):
+    repo = read_export(_write(tmp_path, TWO_DBDS))
+    assert set(repo.sources) == {("CRM_DB", "CUSTOMERS"), ("ERP_DB", "CUSTOMERS")}
+    m = repo.mapping("m")
+    crm, erp = (repo.source_for(m.instances[n]) for n in ("CUSTOMERS", "CUSTOMERS1"))
+    assert (crm.owner, crm.columns[0].name) == ("CRM", "CRM_ID")
+    assert (erp.owner, erp.columns[0].name) == ("ERP", "ERP_ID")
+
+
+def test_source_name_without_dbd_must_be_unambiguous(tmp_path):
+    no_dbd = TWO_DBDS.replace(' DBDNAME="ERP_DB" TRANSFORMATION_TYPE', " TRANSFORMATION_TYPE")
+    with pytest.raises(ReaderError, match=r"CUSTOMERS1 .*\(no DBDNAME"):
+        read_export(_write(tmp_path, no_dbd))
+
+
+def test_duplicate_source_in_same_dbd_raises(tmp_path):
+    dup = TWO_DBDS.replace('DBDNAME="ERP_DB"><SOURCEFIELD', 'DBDNAME="CRM_DB"><SOURCEFIELD')
+    with pytest.raises(ReaderError, match="duplicate source CUSTOMERS in DBD 'CRM_DB'"):
+        read_export(_write(tmp_path, dup))
