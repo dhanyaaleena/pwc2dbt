@@ -767,14 +767,55 @@ def test_bad_expressions(tmp_path, ports, message):
         generate_model(repo, repo.mappings[0], "DIM", PLAIN)
 
 
-def test_other_transformations_are_unsupported_for_now(tmp_path):
+def filter_export(condition: str, id_default: str | None = None) -> Export:
     x = customers_export()
-    x.transformation("FIL_RICH", "Filter", [port("ID", "INPUT/OUTPUT", "decimal")], {"Filter Condition": "ID > 1"})
-    x.connect("SQ_CUSTOMERS", "FIL_RICH", ["ID"])
+    x.transformation(
+        "FIL",
+        "Filter",
+        [port("ID", "INPUT/OUTPUT", "decimal", default=id_default), port("NAME"), port("BALANCE", "INPUT/OUTPUT", "decimal")],
+        {"Filter Condition": condition},
+    )
+    x.connect("SQ_CUSTOMERS", "FIL", ["ID", "NAME", "BALANCE"])
+    x.target("DIM", [("ID", "number(p,s)", 10, 0), ("NAME", "varchar2", 50, 0)])
+    x.connect("FIL", "DIM", ["ID", "NAME"])
+    return x
+
+
+# rows: (1, ann, 150.00), (2, bob, 20.50), (NULL, cy, NULL), (4, dee, 0)
+FILTER_ROWS = CUSTOMER_ROWS.replace("(null, 'cy', null))", "(null, 'cy', null), (4, 'dee', 0))")
+
+
+@pytest.mark.parametrize(
+    "condition, names",
+    [
+        ("BALANCE > 50", ["ann"]),  # NULL > 50 is NULL: treated as FALSE, so cy is dropped
+        ("NOT ISNULL(ID)", ["ann", "bob", "dee"]),  # the sample's FIL_LOCS
+        ("BALANCE", ["ann", "bob"]),  # numeric: non-zero is TRUE, 0 and NULL are not
+        ("balance - 20.5", ["ann", "dee"]),  # arithmetic too (bob: 0); port names are case-insensitive
+        ("", ["ann", "bob", "cy", "dee"]),  # blank: everything passes
+        ("1", ["ann", "bob", "cy", "dee"]),
+    ],
+)
+def test_filter_keeps_rows_where_the_condition_is_true(tmp_path, condition, names):
+    rows, _, model = run(filter_export(condition).read(tmp_path), "DIM", {"customers": FILTER_ROWS})
+    assert sorted(name for _, name in rows) == names
+    assert model.warnings == []
+
+
+def test_filter_sql_and_input_default(tmp_path):
+    rows, _, model = run(filter_export("BALANCE", id_default="ERROR('no id')").read(tmp_path), "DIM", {"customers": FILTER_ROWS})
+    assert sorted(name for _, name in rows) == ["ann", "bob"]
+    assert cte(model.sql, "fil").rstrip().endswith("where sq_customers.id is not null\n      and sq_customers.balance <> 0")
+
+
+def test_other_transformations_are_unsupported(tmp_path):
+    x = customers_export()
+    x.transformation("LKP_X", "Lookup Procedure", [port("ID", "INPUT/OUTPUT", "decimal")])
+    x.connect("SQ_CUSTOMERS", "LKP_X", ["ID"])
     x.target("DIM", [("ID", "number(p,s)", 10, 0)])
-    x.connect("FIL_RICH", "DIM", ["ID"])
+    x.connect("LKP_X", "DIM", ["ID"])
     repo = x.read(tmp_path)
-    with pytest.raises(Unsupported, match="Filter transformation FIL_RICH is not supported yet"):
+    with pytest.raises(Unsupported, match="Lookup Procedure transformation LKP_X is not supported yet"):
         generate_model(repo, repo.mappings[0], "DIM", PLAIN)
 
 
@@ -823,6 +864,7 @@ def test_sample_models_run_on_seeds(sample_repo, seeded):
         ("m_FL_JS_MARTS_CORE", "ORDER_ITEMS"),  # 2 joins, supplies aggregated per product, master outer
         ("m_FL_JS_MARTS_CORE", "CUSTOMERS"),  # orders aggregated per customer, master outer
         ("m_FL_JS_MARTS_CORE", "ORDERS"),  # items aggregated per order, master outer, counter after a sorter
+        ("m_FL_JS_MARTS_ENRICHED", "STORE_DAILY_KPIS"),  # sorters, variables, aggregator, outer join + filter
     ]:
         model = generate_model(sample_repo, sample_repo.mapping(mapping), target, PLAIN)
         con.execute(f"create table {model.name} as {model.sql}")
@@ -844,6 +886,7 @@ def test_sample_models_run_on_seeds(sample_repo, seeded):
         "order_items": 90900,
         "customers": 935,  # every customer has an order (analysis §4.4)
         "orders": 61465,  # items_agg LEFT JOIN orders drops the 483 orders with no items (analysis §4.3)
+        "store_daily_kpis": 538,  # one row per location and day with orders
     }
     assert warnings == {
         "stg_customers": [],
@@ -867,6 +910,9 @@ def test_sample_models_run_on_seeds(sample_repo, seeded):
         "order_items": [],
         "customers": [],
         "orders": [],
+        "store_daily_kpis": [
+            "WARN [m_FL_JS_MARTS_ENRICHED/RTR_ORDER_VALUE_BAND] group DEFAULT1 is not connected; its rows are dropped"
+        ],
     }
     # The XML wires dollars into PRODUCT_PRICE_CENTS and cents into PRODUCT_PRICE; kept literally.
     price = con.sql("select product_price, product_price_cents, is_food_item from stg_products where product_id = 'JAF-001'")
@@ -922,3 +968,9 @@ def test_sample_models_run_on_seeds(sample_repo, seeded):
     assert con.sql("select min(customer_order_number), max(customer_order_number), count(distinct customer_order_number) from orders").fetchall() == [
         (1, 61465, 61465)
     ]
+
+    # STORE_DAILY_KPIS: the v_PREV_* variables are set before they're compared, so IS_FIRST_CUSTOMER is
+    # always 0 (analysis §5.4). FIL_LOCS (NOT ISNULL(LOCATION_ID)) drops the locations without orders
+    # that the reversed outer join adds, so every order is counted exactly once.
+    kpis = con.sql("select count(*) filter (where location_id is null), sum(unique_customers), sum(orders_count) from store_daily_kpis")
+    assert kpis.fetchall() == [(0, 0, 61465)]

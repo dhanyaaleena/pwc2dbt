@@ -19,7 +19,7 @@ Each model is a `WITH` chain in topological order. Each CTE is named after its i
 |---|---|
 | Source Qualifier | `select <ports> from {{ source/ref }}`, plus `distinct` for Select Distinct. Like PowerCenter's generated query, it selects only the ports wired onward, which matters for `distinct` |
 | Expression | passthroughs plus output expressions. Variable ports are inlined in declaration order (see §3) |
-| Filter | `where <cond>` |
+| Filter | `where <cond>`. Only TRUE passes: NULL counts as FALSE (as in SQL), and a numeric condition (a numeric port, a number, arithmetic) becomes `<> 0`, since PowerCenter treats non-zero as TRUE. A blank condition passes everything |
 | Joiner | Normal → `detail join master`, Master Outer → `detail left join master`, Detail Outer → `master left join detail`, Full → `full join`. Conditions are `port = port`, ANDed. NULL keys never match, as in PowerCenter. A constant default on a key port becomes `coalesce`; `Case Sensitive String Comparison = NO` adds `lower()` to string keys |
 | Aggregator | `group by` on the group-by ports. Each output is a group-by port or an expression whose port references all sit inside an aggregate (`SUM/AVG/MIN/MAX/COUNT`, incl. `COUNT(*)` and `SUM(IIF(…))`). Anything else (PowerCenter returns the last row's value), nested aggregates, and aggregators without group-by ports are unsupported. Aggregates outside an Aggregator are unsupported |
 | Router | one CTE per *connected* output group. The condition comes from the `GROUP` element's `EXPRESSION` (whitespace stripped), not from the ports: `where <group cond>`. Each output port maps to an input port through `REF_FIELD` (`LOCATION_ID1` → `LOCATION_ID`), so the CTE selects `LOCATION_ID AS LOCATION_ID1`, and so on. A DEFAULT group gets `where not (c1) and not (c2) …`, with NULL conditions counted as false, i.e. `coalesce(c, false)`. Unconnected groups drop their rows, with a warning. A row matching several groups comes out once per group |
@@ -47,12 +47,14 @@ Both order by the same row number, so rows with equal keys are counted in the sa
 
 ## 4. Warnings (`checks.py`)
 These run on the IR. Each prints `WARN [mapping/instance] …` and is collected into `<out>/conversion_report.md`.
-- **Outer join direction:** an `ISNULL()` or `'Unknown'`-style default on a port whose column traces back (through connectors and passthroughs) to the *preserved* side of an outer join, where it can never be NULL.
+- **Outer join direction:** NULL handling (`ISNULL(x)` in an expression, filter or router condition, or a constant default on an input port) on a port whose value traces back (through connectors, pass-through ports, sorters, filters, router `REF_FIELD`s and normal joins) to the *preserved* side of an outer join, where that join never makes it NULL. The trace also goes on past the side of a later outer join that can be missing, so a chain of backwards joins is flagged at each one.
 - **Swapped wires:** a connector `A.x → B.y` where `A` also has an output port named `y`. This catches swaps and rotations, but not legitimate renames like `ID → CUSTOMER_ID`.
 - **Overwritten variable:** a variable reads an earlier variable `v = P` and also reads `P` itself, so the comparison is always true. Also any previous-row pattern (§3).
 - **Skipped NULLs:** an input default of `ERROR` drops rows with a NULL in that column. PowerCenter reports these as errors; the converted SQL drops them silently. In the sample this applies to `EXP_LOCATIONS.TAX_RATE` and `EXP_ORDER_ITEMS.ORDER_ID`.
 - **Two-digit years:** a `TO_DATE` format with `YY` or `RR`. PowerCenter picks the century relative to the year the session runs; DuckDB's `%y` uses a fixed pivot (00–68 → 20xx).
-- Informational: unconnected router groups, an unused parameter file, Command tasks we skip.
+- Informational: unconnected router groups. (An unused parameter file and skipped Command tasks would need the workflow, which the reader doesn't load yet.)
+
+`sqlgen` raises the warnings that come up while translating (skipped NULLs, two-digit years, previous-row variables, unconnected groups); `checks.py` runs the first three on the IR. Each model lists both, for the instances it is built from, at the top of its SQL and in the report.
 
 ## 5. What isn't supported
 Lookups, Sequence Generator, Update Strategy, Normalizer, Rank, Stored Procedure, Java/Custom transformations (other than Union), mapplets, SQL overrides (SQ `Sql Query`, user-defined joins, Source Filter: all SQL in the source database's dialect), joiners with non-equality conditions, `ABORT` input defaults, and session-level overrides (except the target pre-SQL truncate, which maps to `table`). Workflow logic and Command tasks are ignored. Intermediate port precision is ignored; only target types are applied.

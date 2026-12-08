@@ -1,6 +1,6 @@
 """Generate one dbt model (a CTE chain) per target instance (design §2).
 
-Supported so far: Source Qualifier, Expression (incl. the counter pattern after a Sorter),
+Supported: Source Qualifier, Expression (incl. the counter pattern after a Sorter), Filter,
 Joiner, Sorter, Router, Union, Aggregator, and the final select into the target.
 Any other transformation on the way to the target raises Unsupported; the caller stubs
 the model (design §5).
@@ -121,6 +121,8 @@ class _ModelBuilder:
                 ctes.append((name, self._source_qualifier(i)))
             elif i.transformation_type == "Expression":
                 ctes.extend(self._expression(i))  # plus one for counter groups, if any
+            elif i.transformation_type == "Filter":
+                ctes.append((name, self._filter(i)))
             elif i.transformation_type == "Joiner":
                 ctes.append((name, self._joiner(i)))
             elif i.transformation_type == "Sorter":
@@ -300,6 +302,31 @@ class _ModelBuilder:
     def _upstream_instance(self, inst: Instance) -> str | None:
         ups = {c.from_instance for c in self.incoming[inst.name]}
         return ups.pop() if len(ups) == 1 else None
+
+    # ------------------------------------------------------------ filter
+
+    def _filter(self, inst: Instance) -> str:
+        """Rows where the condition is TRUE pass. NULL counts as FALSE (as in a SQL `where`), and a
+        numeric condition is TRUE when non-zero. A blank condition is TRUE."""
+        t = self.m.transformation_of(inst.name)
+        up = self._from(inst, self.incoming[inst.name])
+        inputs, filters = self._inputs(inst, t, up, self.incoming[inst.name])
+
+        def ref(name: str) -> str:
+            if name.upper() not in inputs:
+                raise Unsupported(f"{inst.name}: filter condition refers to {name}, which is not an input port")
+            return inputs[name.upper()]
+
+        text = t.attributes.get("Filter Condition", "").strip()
+        if text:
+            node = parse(text)
+            condition = self._sql(inst, node, ref)
+            if _is_numeric(node, t):
+                condition = f"{condition} <> 0"
+            filters = filters + [condition]
+        needed = self._needed_outputs(inst)
+        columns = [_alias(inputs[p.name.upper()], p.name) for p in t.ports if p.is_output and p.name.upper() in needed]
+        return _select(columns, up, where=filters)
 
     # ------------------------------------------------------------ joiner
 
@@ -732,6 +759,24 @@ def _check_aggregate(node: Node, keys: set[str], inst: str, port: str, inside: b
         raise Unsupported(f"{inst}: port {port} is neither grouped nor aggregated ({node.name})")
     for c in _children(node):
         _check_aggregate(c, keys, inst, port, inside)
+
+
+_NUMERIC_TYPES = {"decimal", "double", "integer", "small integer", "bigint", "real"}
+
+
+def _is_numeric(node: Node, t: Transformation) -> bool:
+    """Whether a condition is a number rather than TRUE/FALSE: a numeric port, a number, arithmetic."""
+    match node:
+        case Literal(kind="number"):
+            return True
+        case Ref(name=name):
+            port = next((p for p in t.ports if p.name.upper() == name.upper()), None)
+            return port is not None and port.datatype.lower() in _NUMERIC_TYPES
+        case Binary(op="+" | "-" | "*" | "/" | "%"):
+            return True
+        case Unary(op="-" | "+"):
+            return True
+    return False
 
 
 def _no_refs(inst: Instance, port: str) -> Callable[[str], str]:

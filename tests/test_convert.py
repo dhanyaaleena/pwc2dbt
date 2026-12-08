@@ -8,8 +8,8 @@ from pwc2dbt.convert import EXIT_BAD_INPUT, EXIT_OK, EXIT_STUBBED, _stub
 ORDERS = [("ID", "number(p,s)", 10, 0), ("STATUS", "varchar2", 10, 0), ("AMOUNT", "number(p,s)", 12, 2)]
 
 
-def export(with_filter: bool) -> Export:
-    """RAW_ORDERS -> STG_ORDERS (with an ERROR input default), STG_ORDERS -> BIG_ORDERS (via a Filter)."""
+def export(with_lookup: bool) -> Export:
+    """RAW_ORDERS -> STG_ORDERS (with an ERROR input default), STG_ORDERS -> BIG_ORDERS (via a Lookup)."""
     x = Export()
     x.source("RAW_ORDERS", ORDERS)
     x.source_qualifier("SQ_RAW_ORDERS", "RAW_ORDERS")
@@ -21,13 +21,13 @@ def export(with_filter: bool) -> Export:
     x.connect("SQ_RAW_ORDERS", "EXP", ["ID", "STATUS", "AMOUNT"])
     x.target("STG_ORDERS", ORDERS)
     x.connect("EXP", "STG_ORDERS", ["ID", "STATUS", "AMOUNT"])
-    if with_filter:
+    if with_lookup:
         x.source("STG_ORDERS", ORDERS, owner="STG", instance="STG_ORDERS1")  # also a target: ref()
         x.source_qualifier("SQ_STG_ORDERS", "STG_ORDERS", instance="STG_ORDERS1")
-        x.transformation("FIL_BIG", "Filter", [port("ID", "INPUT/OUTPUT", "decimal")], {"Filter Condition": "ID > 1"})
-        x.connect("SQ_STG_ORDERS", "FIL_BIG", ["ID"])
+        x.transformation("LKP_BIG", "Lookup Procedure", [port("ID", "INPUT/OUTPUT", "decimal")])
+        x.connect("SQ_STG_ORDERS", "LKP_BIG", ["ID"])
         x.target("BIG_ORDERS", [("ID", "number(p,s)", 10, 0)])
-        x.connect("FIL_BIG", "BIG_ORDERS", ["ID"])
+        x.connect("LKP_BIG", "BIG_ORDERS", ["ID"])
     return x
 
 
@@ -41,7 +41,7 @@ def convert(tmp_path, x: Export, capsys):
 
 
 def test_writes_a_dbt_project(tmp_path, capsys):
-    code, out, stdout, stderr = convert(tmp_path, export(with_filter=True), capsys)
+    code, out, stdout, stderr = convert(tmp_path, export(with_lookup=True), capsys)
     assert code == EXIT_STUBBED
 
     assert sorted(p.name for p in (out / "models").iterdir()) == ["big_orders.sql", "sources.yml", "stg_orders.sql"]
@@ -52,7 +52,7 @@ def test_writes_a_dbt_project(tmp_path, capsys):
     stub = (out / "models" / "big_orders.sql").read_text()
     assert "{{ config(tags=['pwc2dbt_stub']) }}" in stub
     # only when dbt executes, so the project still parses and the other models build
-    assert '{% if execute %}{{ exceptions.raise_compiler_error("pwc2dbt: Filter transformation FIL_BIG is not supported yet") }}{% endif %}' in stub
+    assert '{% if execute %}{{ exceptions.raise_compiler_error("pwc2dbt: Lookup Procedure transformation LKP_BIG is not supported yet") }}{% endif %}' in stub
 
     # STG_ORDERS is also a target, so it's a ref() and not a source
     sources = (out / "models" / "sources.yml").read_text()
@@ -69,18 +69,18 @@ def test_writes_a_dbt_project(tmp_path, capsys):
 
     report = (out / "conversion_report.md").read_text()
     assert "2 models: 1 converted, 1 stubbed." in report
-    assert "- `big_orders`: Filter transformation FIL_BIG is not supported yet" in report
+    assert "- `big_orders`: Lookup Procedure transformation LKP_BIG is not supported yet" in report
     assert "### `stg_orders`\n\n- WARN [m_test/EXP] rows with a NULL ID are skipped" in report
 
     assert stderr.splitlines() == [
         "WARN [m_test/EXP] rows with a NULL ID are skipped (input default ERROR); PowerCenter logs them as errors",
-        "STUB [m_test/BIG_ORDERS] Filter transformation FIL_BIG is not supported yet",
+        "STUB [m_test/BIG_ORDERS] Lookup Procedure transformation LKP_BIG is not supported yet",
     ]
     assert "2 models" in stdout and "1 stubbed" in stdout
 
 
 def test_everything_converted_exits_0(tmp_path, capsys):
-    code, out, _, _ = convert(tmp_path, export(with_filter=False), capsys)
+    code, out, _, _ = convert(tmp_path, export(with_lookup=False), capsys)
     assert code == EXIT_OK
     assert "None." not in (out / "conversion_report.md").read_text()  # the ERROR default warning is there
 
@@ -94,7 +94,7 @@ def test_bad_xml_exits_1(tmp_path, capsys):
 
 
 def test_target_loaded_by_two_mappings_exits_1(tmp_path, capsys):
-    x = export(with_filter=False)
+    x = export(with_lookup=False)
     xml = x.xml().replace("</FOLDER>", "")  # copy the mapping under another name
     mapping = xml[xml.index("<MAPPING ") : xml.index("</MAPPING>") + len("</MAPPING>")]
     xml = xml.replace("</MAPPING>", "</MAPPING>" + mapping.replace('NAME="m_test"', 'NAME="m_again"'), 1) + "</FOLDER>"
@@ -106,3 +106,14 @@ def test_target_loaded_by_two_mappings_exits_1(tmp_path, capsys):
 
 def test_stub_message_is_escaped():
     assert 'raise_compiler_error("pwc2dbt: IIF(X = \\"a\\", 1)") ' in _stub('IIF(X = "a", 1)')
+
+
+def test_check_findings_go_into_the_model_and_the_report(tmp_path, capsys):
+    from test_checks import wired
+
+    code, out, _, stderr = convert(tmp_path, wired({"ID": "ORDER_ID", "DOLLARS": "CENTS", "CENTS": "DOLLARS"}), capsys)
+    assert code == EXIT_OK
+    swapped = "WARN [m_test/OUT] wires from EXP look swapped: DOLLARS -> CENTS, CENTS -> DOLLARS."
+    assert swapped in (out / "models" / "out.sql").read_text().splitlines()[1]
+    assert swapped in (out / "conversion_report.md").read_text()
+    assert swapped in stderr
