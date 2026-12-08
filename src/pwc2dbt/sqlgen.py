@@ -1,9 +1,306 @@
-"""Generate one dbt model (a CTE chain) per target instance (design §2)."""
+"""Generate one dbt model (a CTE chain) per target instance (design §2).
+
+Supported so far: Source Qualifier, Expression, and the final select into the target.
+Any other transformation on the way to the target raises Unsupported; the caller stubs
+the model (design §5).
+
+Each CTE is named after its instance and exposes that instance's output ports as columns,
+under the port names. Wires are followed literally: an Expression reads its input port
+`X` as `<upstream cte>.<port wired into X>`.
+"""
 
 from __future__ import annotations
 
-from pwc2dbt.ir import Mapping, Repository
+import graphlib
+from collections import defaultdict
+from collections.abc import Callable
+from dataclasses import dataclass, field
+
+from pwc2dbt.checks import Finding
+from pwc2dbt.expr import Call, Literal, Node, parse
+from pwc2dbt.expr import Unsupported as Unsupported  # re-exported for callers
+from pwc2dbt.ir import Column, Connector, Instance, Mapping, Parameter, Repository, Table
+from pwc2dbt.sqlexpr import dbt_var, ident, quote, to_sql
+
+# ---------------------------------------------------------------- public API
 
 
-def model_sql(repo: Repository, mapping: Mapping, target_instance: str) -> str:
-    raise NotImplementedError("sqlgen.model_sql")
+@dataclass
+class Resolver:
+    """How a model refers to what's outside it: the tables it reads, and $$parameters."""
+
+    relation: Callable[[Table], str]
+    param: Callable[[Parameter], str] = dbt_var
+
+
+def dbt_resolver(repo: Repository) -> Resolver:
+    """A source with the same name as a target in the export is `ref()`, the rest `source(owner, name)`."""
+    targets = {name.lower() for name in repo.targets}
+
+    def relation(table: Table) -> str:
+        name = table.name.lower()
+        if name in targets:
+            return f"{{{{ ref({quote(name)}) }}}}"
+        return f"{{{{ source({quote(table.owner.lower())}, {quote(name)}) }}}}"
+
+    return Resolver(relation)
+
+
+@dataclass
+class Model:
+    name: str  # dbt model name: the target name, lower-cased
+    sql: str
+    warnings: list[Finding] = field(default_factory=list)
+
+
+def generate_model(repo: Repository, mapping: Mapping, target_instance: str, resolver: Resolver) -> Model:
+    """SQL for the target instance `target_instance` of `mapping`. Raises Unsupported."""
+    return _ModelBuilder(repo, mapping, resolver).build(target_instance)
+
+
+def duckdb_type(col: Column) -> str:
+    """DuckDB type for a target column (Oracle types in this export)."""
+    t, p, s = col.datatype.lower(), col.precision, col.scale
+    if t in ("varchar2", "nvarchar2", "varchar", "char", "nchar", "clob", "nclob"):
+        return "varchar"
+    if t == "date" or t.startswith("timestamp"):  # Oracle DATE carries a time of day
+        return "timestamp"
+    if t in ("number", "number(p,s)", "numeric", "decimal"):
+        if p == 0:  # unconstrained NUMBER
+            return "double"
+        if s == 0:  # ids, counts and 1/0 flags stay integers
+            return "integer" if p <= 9 else "bigint" if p <= 18 else f"decimal({min(p, 38)},0)"
+        return f"decimal({min(p, 38)},{s})"
+    if t in ("integer", "int", "smallint"):
+        return "integer"
+    if t in ("float", "binary_float", "binary_double"):
+        return "double"
+    raise Unsupported(f"column {col.name} has unsupported type {col.datatype}")
+
+
+# ---------------------------------------------------------------- builder
+
+_INDENT = " " * 8
+
+
+class _ModelBuilder:
+    def __init__(self, repo: Repository, mapping: Mapping, resolver: Resolver):
+        self.repo, self.m, self.resolver = repo, mapping, resolver
+        self.warnings: list[Finding] = []
+        self.incoming: dict[str, list[Connector]] = defaultdict(list)
+        self.outgoing: dict[str, list[Connector]] = defaultdict(list)
+        for c in mapping.connectors:
+            self.incoming[c.to_instance].append(c)
+            self.outgoing[c.from_instance].append(c)
+
+    def build(self, target: str) -> Model:
+        inst = self.m.instances.get(target)
+        if inst is None or inst.kind != "target":
+            raise ValueError(f"{self.m.name}: {target} is not a target instance")
+        self.members = self._ancestors(target) | {target}
+
+        ctes: list[tuple[str, str]] = []
+        for name in self._topological(self.members):
+            i = self.m.instances[name]
+            if i.kind in ("source", "target"):
+                continue
+            if i.kind != "transformation":
+                raise Unsupported(f"{i.kind} {name} is not supported")
+            if i.transformation_type == "Source Qualifier":
+                ctes.append((name, self._source_qualifier(i)))
+            elif i.transformation_type == "Expression":
+                ctes.append((name, self._expression(i)))
+            else:
+                raise Unsupported(f"{i.transformation_type} transformation {name} is not supported yet")
+
+        parts = [f"{ident(name)} as (\n{body}\n)" for name, body in ctes]
+        sql = ("with\n\n" + ",\n\n".join(parts) + "\n\n" if parts else "") + self._target_select(inst) + "\n"
+        return Model(inst.ref_name.lower(), sql, self.warnings)
+
+    # ------------------------------------------------------------ graph
+
+    def _ancestors(self, name: str) -> set[str]:
+        seen: set[str] = set()
+        stack = [name]
+        while stack:
+            for c in self.incoming[stack.pop()]:
+                if c.from_instance not in seen:
+                    seen.add(c.from_instance)
+                    stack.append(c.from_instance)
+        return seen
+
+    def _topological(self, members: set[str]) -> list[str]:
+        graph = {
+            n: {c.from_instance for c in self.incoming[n] if c.from_instance in members}
+            for n in self.m.instances  # mapping order keeps the output stable
+            if n in members
+        }
+        try:
+            return list(graphlib.TopologicalSorter(graph).static_order())
+        except graphlib.CycleError as exc:
+            raise ValueError(f"{self.m.name}: instances form a cycle: {exc.args[1]}") from exc
+
+    def _single_upstream(self, inst: Instance) -> str:
+        ups = {c.from_instance for c in self.incoming[inst.name]}
+        if not ups:
+            raise Unsupported(f"{inst.name} has no connected inputs")
+        if len(ups) > 1:
+            raise Unsupported(f"{inst.name} reads from several instances: {sorted(ups)}")
+        return ups.pop()
+
+    def _needed_outputs(self, inst: Instance) -> set[str]:
+        """Output ports wired into this model. Unwired outputs are left out of the SQL."""
+        return {c.from_port.upper() for c in self.outgoing[inst.name] if c.to_instance in self.members}
+
+    def _warn(self, inst: Instance, message: str) -> None:
+        self.warnings.append(Finding(self.m.name, inst.name, message))
+
+    # ------------------------------------------------------------ source qualifier
+
+    def _source_qualifier(self, inst: Instance) -> str:
+        t = self.m.transformation_of(inst.name)
+        for attr in ("Sql Query", "User Defined Join", "Source Filter"):  # SQL in the source database's dialect
+            if t.attributes.get(attr, "").strip():
+                raise Unsupported(f"{attr} on {inst.name}")
+        for attr in ("Pre SQL", "Post SQL"):
+            if t.attributes.get(attr, "").strip():
+                self._warn(inst, f"{attr} is ignored")
+
+        up = self._single_upstream(inst)
+        src = self.m.instances[up]
+        if src.kind != "source":
+            raise Unsupported(f"{inst.name} reads from {up}, which is not a source")
+        table = self.repo.source_for(src)
+        wired = {c.to_port: c.from_port for c in self.incoming[inst.name]}
+        # Like PowerCenter's generated query: only ports wired onward (anywhere in the mapping,
+        # since it is one query per session). That matters for Select Distinct.
+        used = {c.from_port for c in self.outgoing[inst.name]}
+        columns = [_alias(ident(wired[p.name]), p.name) for p in t.ports if p.name in wired and p.name in used]
+        if not columns:
+            raise Unsupported(f"{inst.name} has no ports wired onward")
+
+        distinct = " distinct" if t.attributes.get("Select Distinct") == "YES" else ""
+        return _select(columns, self.resolver.relation(table), distinct=distinct)
+
+    # ------------------------------------------------------------ expression
+
+    def _expression(self, inst: Instance) -> str:
+        t = self.m.transformation_of(inst.name)
+        up = self._single_upstream(inst)
+        wired = {c.to_port.upper(): c.from_port for c in self.incoming[inst.name]}
+
+        # Input values, with the input-side default applied (design §2, "Port default values").
+        inputs: dict[str, str] = {}
+        filters: list[str] = []
+        for p in t.ports:
+            if not p.is_input:
+                continue
+            value = f"{ident(up)}.{ident(wired[p.name.upper()])}" if p.name.upper() in wired else "null"
+            default = _parse_default(p.default_value)
+            if isinstance(default, Call) and default.name == "ERROR":
+                filters.append(f"{value} is not null")
+                self._warn(inst, f"rows with a NULL {p.name} are skipped (input default ERROR); PowerCenter logs them as errors")
+            elif isinstance(default, Call) and default.name == "ABORT":
+                raise Unsupported(f"ABORT default on {inst.name}.{p.name}")
+            elif default is not None:
+                value = f"coalesce({value}, {self._sql(inst, default, _no_refs(inst, p.name))})"
+            inputs[p.name.upper()] = value
+
+        # Variables: evaluated in port order. An earlier variable is the current row's value,
+        # so it's inlined; the variable itself or a later one is the previous row's value.
+        variables = [p for p in t.ports if p.is_variable]
+        position = {p.name.upper(): i for i, p in enumerate(variables)}
+        rendered: dict[str, str] = {}
+
+        def resolve(name: str, at: int | None) -> str:  # at: index of the variable being evaluated
+            key = name.upper()
+            if key in inputs:
+                return inputs[key]
+            if key in position:
+                j = position[key]
+                if at is not None and j >= at:
+                    self._warn(
+                        inst,
+                        f"{variables[at].name} reads {variables[j].name} from the previous row; "
+                        "not translated, it is NULL in the SQL",
+                    )
+                    return f"null /* TODO(pwc2dbt): previous-row value of {variables[j].name} */"
+                if key not in rendered:
+                    v = variables[j]
+                    if not v.expression:
+                        raise Unsupported(f"variable port {inst.name}.{v.name} has no expression")
+                    rendered[key] = self._sql(inst, parse(v.expression), lambda n: resolve(n, j))
+                return rendered[key]
+            if t.has_port(name):
+                raise Unsupported(f"{inst.name}: an expression reads output port {name}")
+            raise Unsupported(f"{inst.name}: expression refers to unknown port {name}")
+
+        needed = self._needed_outputs(inst)
+        columns = []
+        for p in t.ports:
+            if not p.is_output or p.name.upper() not in needed:
+                continue
+            if p.is_input:  # input/output: passes the input value through
+                sql = inputs[p.name.upper()]
+            elif p.expression:
+                sql = self._sql(inst, parse(p.expression), lambda n: resolve(n, None))
+            else:
+                sql = "null"
+            columns.append(_alias(sql, p.name))
+        return _select(columns, ident(up), where=filters)
+
+    def _sql(self, inst: Instance, node: Node, ref: Callable[[str], str]) -> str:
+        found: list[str] = []
+        sql = to_sql(node, ref=ref, param=self._param, warnings=found)
+        for message in found:
+            self._warn(inst, message)
+        return sql
+
+    def _param(self, name: str) -> str:
+        p = self.m.parameters.get(name)
+        if p is None:
+            raise Unsupported(f"{self.m.name}: unknown parameter {name}")
+        return self.resolver.param(p)
+
+    # ------------------------------------------------------------ target
+
+    def _target_select(self, inst: Instance) -> str:
+        table = self.repo.targets[inst.ref_name]
+        up = self._single_upstream(inst)
+        wired = {c.to_port: c.from_port for c in self.incoming[inst.name]}
+        columns = []
+        for col in table.columns:
+            value = f"{ident(up)}.{ident(wired[col.name])}" if col.name in wired else "null"
+            columns.append(f"cast({value} as {duckdb_type(col)}) as {ident(col.name)}")
+        return _select(columns, ident(up), indent="    ")
+
+
+# ---------------------------------------------------------------- helpers
+
+
+def _alias(sql: str, port: str) -> str:
+    name = ident(port)
+    return sql if sql == name or sql.endswith(f".{name}") else f"{sql} as {name}"
+
+
+def _select(columns: list[str], source: str, *, where: list[str] = (), distinct: str = "", indent: str = _INDENT) -> str:
+    outer = indent[:-4]
+    sql = f"{outer}select{distinct}\n" + ",\n".join(indent + c for c in columns) + f"\n{outer}from {source}"
+    if where:
+        sql += f"\n{outer}where " + f"\n{outer}  and ".join(where)
+    return sql
+
+
+def _parse_default(text: str | None) -> Node | None:
+    """Parsed input-side default, or None when it is NULL / blank (PowerCenter's own default)."""
+    if not text or not text.strip():
+        return None
+    node = parse(text)
+    return None if isinstance(node, Literal) and node.kind == "null" else node
+
+
+def _no_refs(inst: Instance, port: str) -> Callable[[str], str]:
+    def ref(name: str) -> str:
+        raise Unsupported(f"default value of {inst.name}.{port} refers to port {name}")
+
+    return ref

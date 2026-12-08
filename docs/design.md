@@ -11,11 +11,11 @@
 Each mapping becomes a graph of instances, with a node per instance and an edge per connector, sorted with `graphlib.TopologicalSorter`. A cycle is an error. For each target instance we take the subgraph of its ancestors. **Model resolution:** a target becomes `models/<target_name>.sql`. A source with the same name as a target in the file becomes `{{ ref() }}`. Every other source becomes `{{ source(owner, name) }}`, written out in a generated `sources.yml`. All names are lowercased.
 
 ## 2. Generate SQL: one CTE per instance (`sqlgen.py`)
-Each model is a `WITH` chain in topological order. Each CTE is named after its instance and exposes that transformation's **output ports as columns, using the port names**. Every CTE starts by renaming its upstream columns via the connectors (`up.from_port AS to_port`), so expressions can use the port names unchanged. That's how cross-wired connectors come through literally. I think this is the right shape, rather than collapsing steps: the SQL reads like the mapping, each step can be debugged by selecting from its CTE, and DuckDB inlines CTEs, so performance isn't a concern. The cost is that targets sharing upstream steps (the 5 enriched targets) each repeat the shared chain. Pulling that out into ephemeral intermediate models isn't worth the time.
+Each model is a `WITH` chain in topological order. Each CTE is named after its instance and exposes that transformation's **output ports as columns, using the port names**. An input port reads the upstream column it is wired to (`up.from_port`), so cross-wired connectors come through literally. Only output ports wired onward are emitted. I think this is the right shape, rather than collapsing steps: the SQL reads like the mapping, each step can be debugged by selecting from its CTE, and DuckDB inlines CTEs, so performance isn't a concern. The cost is that targets sharing upstream steps (the 5 enriched targets) each repeat the shared chain. Pulling that out into ephemeral intermediate models isn't worth the time.
 
 | Transformation | SQL |
 |---|---|
-| Source Qualifier | `select <ports> from {{ source/ref }}`, plus `where` for Source Filter and `distinct` for Select Distinct |
+| Source Qualifier | `select <ports> from {{ source/ref }}`, plus `distinct` for Select Distinct. Like PowerCenter's generated query, it selects only the ports wired onward, which matters for `distinct` |
 | Expression | passthroughs plus output expressions. Variable ports are inlined in declaration order (see §3) |
 | Filter | `where <cond>` |
 | Joiner | Normal → `detail join master`, Master Outer → `detail left join master`, Detail Outer → `master left join detail`, Full → `full join` |
@@ -33,7 +33,7 @@ We apply the default in that transformation's own CTE, on its input, where the u
 
 On output ports the default only applies when the port hits a transformation error, so we ignore it. The export has 127 of these, all `ERROR(...)`.
 
-The final `select` lists the target's columns in definition order, each cast to its type (`varchar2`→`varchar`, `number(p,s)`→`decimal(p,s)`, `date`→`timestamp`, since Oracle dates carry a time). An unconnected column becomes `null::<type>`. Materialisation is `table`.
+The final `select` lists the target's columns in definition order, each cast to its type (`varchar2`→`varchar`, `number(p,s)`→`decimal(p,s)` (scale 0: `integer` up to 9 digits, `bigint` up to 18), `date`→`timestamp`, since Oracle dates carry a time). An unconnected column becomes `null::<type>`. Materialisation is `table`.
 
 ## 3. Expressions: a small parser (`expr.py`, `sqlexpr.py`)
 A tokenizer plus a precedence-climbing parser produce an AST: literals, port/`$$param` references, function calls, unary and binary operators (`|| * / % + - = <> != < > <= >= NOT AND OR`), and `--`/`//` comments. A visitor turns the AST into DuckDB SQL: `IIF`→`CASE WHEN`, `DECODE(x,a,r,…,d)`→`CASE x WHEN …`, `ISNULL(x)`→`(x IS NULL)`, `TRUNC(date)`→`date_trunc('day',…)`, `DATE_DIFF(a,b,'DD')`→`(epoch_us(a) - epoch_us(b)) / 86400000000` (PowerCenter returns a fractional double; months and years are unsupported), `a || b` ignores one NULL side, `TO_CHAR/TO_DATE` with format tokens mapped to `strftime/strptime`. String functions and aggregates (`SUM/MIN/MAX/COUNT/AVG`) pass through, and `$$X` becomes `{{ var('x', '<xml default>') }}`. NULL behaviour already matches: `IIF` with a NULL condition takes the else branch, the same as `CASE`. A function or token outside the supported list raises `Unsupported`, which the caller handles as described in §5.
@@ -53,7 +53,7 @@ These run on the IR. Each prints `WARN [mapping/instance] …` and is collected 
 - Informational: unconnected router groups, an unused parameter file, Command tasks we skip.
 
 ## 5. What isn't supported
-Lookups, Sequence Generator, Update Strategy, Normalizer, Rank, Stored Procedure, Java/Custom transformations (other than Union), mapplets, SQL overrides (SQ `Sql Query`, user-defined joins), joiners with non-equality conditions, `ABORT` input defaults, and session-level overrides (except the target pre-SQL truncate, which maps to `table`). Workflow logic and Command tasks are ignored. Intermediate port precision is ignored; only target types are applied.
+Lookups, Sequence Generator, Update Strategy, Normalizer, Rank, Stored Procedure, Java/Custom transformations (other than Union), mapplets, SQL overrides (SQ `Sql Query`, user-defined joins, Source Filter: all SQL in the source database's dialect), joiners with non-equality conditions, `ABORT` input defaults, and session-level overrides (except the target pre-SQL truncate, which maps to `table`). Workflow logic and Command tasks are ignored. Intermediate port precision is ignored; only target types are applied.
 
 **On hitting one:** for an unsupported transformation or SQL override, the affected model is still written, but its body is `{{ exceptions.raise_compiler_error("pwc2dbt: <what> in <instance>") }}`, so it can't be built by accident. Other models are unaffected. For an unsupported function, the expression becomes `null /* TODO: <original> */` with a warning. The CLI exits **0** when everything converted (warnings are fine), **3** if any model was stubbed, and **1** on bad input. 2 is left for argparse usage errors.
 
