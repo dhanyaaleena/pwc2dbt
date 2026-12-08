@@ -88,12 +88,13 @@ class Export:
             ET.SubElement(el, "FIELDDEPENDENCY", INPUTFIELD=i, OUTPUTFIELD=o)
         self._instance(name, "TRANSFORMATION", type_)
 
-    def source_qualifier(self, name: str, source: str, attributes: dict | None = None) -> None:
-        """A Source Qualifier over `source`, one input/output port per column, all wired."""
+    def source_qualifier(self, name: str, source: str, attributes: dict | None = None, instance: str | None = None) -> None:
+        """A Source Qualifier over `source` (source instance `instance`, default the table name),
+        one input/output port per column, all wired."""
         ports = [port(c, "INPUT/OUTPUT", _PORT_TYPE.get(t, "string"), precision=p, scale=s) for c, t, p, s in self.columns[source]]
         self.transformation(name, "Source Qualifier", ports, attributes)
-        ET.SubElement(self._instances[name], "ASSOCIATED_SOURCE_INSTANCE", NAME=source)
-        self.connect(source, name, [c for c, *_ in self.columns[source]])
+        ET.SubElement(self._instances[name], "ASSOCIATED_SOURCE_INSTANCE", NAME=instance or source)
+        self.connect(instance or source, name, [c for c, *_ in self.columns[source]])
 
     def parameter(self, name: str, datatype: str, default: str) -> None:
         ET.SubElement(self.mapping, "MAPPINGVARIABLE", NAME=name, DATATYPE=datatype, DEFAULTVALUE=default, ISPARAM="YES")

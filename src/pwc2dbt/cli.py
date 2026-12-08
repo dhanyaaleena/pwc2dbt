@@ -8,10 +8,7 @@ from pathlib import Path
 
 from pwc2dbt import __version__
 
-# Exit codes (see docs/design.md §5). 2 is argparse's usage-error code.
-EXIT_OK = 0
-EXIT_BAD_INPUT = 1
-EXIT_STUBBED = 3
+from pwc2dbt.convert import EXIT_BAD_INPUT, EXIT_OK, EXIT_STUBBED  # noqa: F401  (design §5)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -34,11 +31,7 @@ def main(argv: list[str] | None = None) -> int:
             return EXIT_BAD_INPUT
         from pwc2dbt.convert import convert
 
-        try:
-            return convert(args.xml, args.out)
-        except NotImplementedError as exc:
-            print(f"error: not implemented yet: {exc}", file=sys.stderr)
-            return EXIT_BAD_INPUT
+        return convert(args.xml, args.out)
 
     return EXIT_BAD_INPUT  # unreachable: argparse enforces a subcommand
 
