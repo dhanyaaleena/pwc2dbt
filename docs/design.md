@@ -24,6 +24,15 @@ Each model is a `WITH` chain in topological order. Each CTE is named after its i
 | Union | `union all`, input groups mapped to output ports via `FIELDDEPENDENCY` |
 | Sorter | passthrough. Its keys are kept for any later window function that needs a row order |
 
+**Port default values.** On an input or input/output port, the default value applies only to NULL input:
+- `ERROR(...)` skips the row (PowerCenter logs it as an error).
+- A constant replaces the NULL.
+- `ABORT(...)` stops the session.
+
+We apply the default in that transformation's own CTE, on its input, where the upstream column is renamed: `ERROR` becomes `where up.from_port is not null` and a constant becomes `coalesce(up.from_port, <const>)`. It never goes at the end of the model: the row has to be gone before any later join, aggregate or counter sees it. `ABORT` is unsupported (§5).
+
+On output ports the default only applies when the port hits a transformation error, so we ignore it. The export has 127 of these, all `ERROR(...)`.
+
 The final `select` lists the target's columns in definition order, each cast to its type (`varchar2`→`varchar`, `number(p,s)`→`decimal(p,s)`, `date`→`timestamp`, since Oracle dates carry a time). An unconnected column becomes `null::<type>`. Materialisation is `table`.
 
 ## 3. Expressions: a small parser (`expr.py`)
@@ -39,14 +48,15 @@ These run on the IR. Each prints `WARN [mapping/instance] …` and is collected 
 - **Outer join direction:** an `ISNULL()` or `'Unknown'`-style default on a port whose column traces back (through connectors and passthroughs) to the *preserved* side of an outer join, where it can never be NULL.
 - **Swapped wires:** a connector `A.x → B.y` where `A` also has an output port named `y`. This catches swaps and rotations, but not legitimate renames like `ID → CUSTOMER_ID`.
 - **Overwritten variable:** a variable reads an earlier variable `v = P` and also reads `P` itself, so the comparison is always true. Also any previous-row pattern (§3).
+- **Skipped NULLs:** an input default of `ERROR` drops rows with a NULL in that column. PowerCenter reports these as errors; the converted SQL drops them silently. In the sample this applies to `EXP_LOCATIONS.TAX_RATE` and `EXP_ORDER_ITEMS.ORDER_ID`.
 - Informational: unconnected router groups, an unused parameter file, Command tasks we skip.
 
 ## 5. What isn't supported
-Lookups, Sequence Generator, Update Strategy, Normalizer, Rank, Stored Procedure, Java/Custom transformations (other than Union), mapplets, SQL overrides (SQ `Sql Query`, user-defined joins), joiners with non-equality conditions, and session-level overrides (except the target pre-SQL truncate, which maps to `table`). Workflow logic and Command tasks are ignored. Intermediate port precision is ignored; only target types are applied.
+Lookups, Sequence Generator, Update Strategy, Normalizer, Rank, Stored Procedure, Java/Custom transformations (other than Union), mapplets, SQL overrides (SQ `Sql Query`, user-defined joins), joiners with non-equality conditions, `ABORT` input defaults, and session-level overrides (except the target pre-SQL truncate, which maps to `table`). Workflow logic and Command tasks are ignored. Intermediate port precision is ignored; only target types are applied.
 
 **On hitting one:** for an unsupported transformation or SQL override, the affected model is still written, but its body is `{{ exceptions.raise_compiler_error("pwc2dbt: <what> in <instance>") }}`, so it can't be built by accident. Other models are unaffected. For an unsupported function, the expression becomes `null /* TODO: <original> */` with a warning. The CLI exits **0** when everything converted (warnings are fine), **3** if any model was stubbed, and **1** on bad input. 2 is left for argparse usage errors.
 
 ## 6. Testing (pytest; `duckdb` added to the `dev` extra)
 - **Expressions (unit):** a table of PowerCenter expression → expected SQL, plus a handful that are actually *evaluated* in in-memory DuckDB to check semantics, not just text: `IIF` with a NULL condition, `DATE_DIFF` argument order, `DECODE` default, integer division. Malformed input or an unknown function must raise `Unsupported`.
-- **Per transformation (DuckDB):** a small helper (`tests/xmlfixture.py`) builds a minimal `POWERMART` XML in code: a source, one transformation under test, a target. The test converts it, loads a few hand-written input rows into DuckDB, runs the generated SQL and compares the output rows. Running it outside dbt works because `sqlgen` takes a resolver that renders `ref`/`source`/`var` as plain table names. There's one fixture per supported type (SQ, Expression incl. inlined variables, Filter, Aggregator, Router with `REF_FIELD` + DEFAULT, Union, Sorter + counter incl. case/null ordering), one per join type, one per warning (each must fire, and a clean fixture must produce none), and one unsupported transformation (stub model, exit code 3).
+- **Per transformation (DuckDB):** a small helper (`tests/xmlfixture.py`) builds a minimal `POWERMART` XML in code: a source, one transformation under test, a target. The test converts it, loads a few hand-written input rows into DuckDB, runs the generated SQL and compares the output rows. Running it outside dbt works because `sqlgen` takes a resolver that renders `ref`/`source`/`var` as plain table names. There's one fixture per supported type (SQ, Expression incl. inlined variables and an `ERROR` input default feeding an Aggregator, to show the row is gone before the aggregate, Filter, Aggregator, Router with `REF_FIELD` + DEFAULT, Union, Sorter + counter incl. case/null ordering), one per join type, one per warning (each must fire, and a clean fixture must produce none), and one unsupported transformation (stub model, exit code 3).
 - **End to end (real XML):** convert `FLOWLINE_DEMO_JAFFLESHOP.xml`, load the jaffle-shop seeds as `raw.*`, `dbt build` on DuckDB. Asserts: all 16 models build; the warnings match a checked-in expected list; key facts from the analysis hold (e.g. `orders` has 61,465 rows because of the reversed join, `customers` has 935, `unique_customers` is all 0). A separate script diffs staging + core against jaffle-shop and writes the differences into the report. The input data lives in the git-ignored `reference/`, so this test is marked `e2e` and skips when it's missing. `scripts/fetch_reference.sh` fetches it, pinned to the analysed commits.
