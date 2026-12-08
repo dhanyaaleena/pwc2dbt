@@ -1,12 +1,13 @@
 """sqlgen: small exports built in code, converted, and run in DuckDB."""
 
 import re
-from pathlib import Path
 
 import pytest
+from seeds import SEEDS, load_sources
 from xmlfixture import Export, port
 
-from pwc2dbt.sqlexpr import ident
+from pwc2dbt.expr import parse
+from pwc2dbt.sqlexpr import ident, to_sql
 from pwc2dbt.sqlgen import Resolver, Unsupported, dbt_resolver, generate_model
 
 duckdb = pytest.importorskip("duckdb")
@@ -201,6 +202,34 @@ def test_later_variable_is_previous_row(tmp_path):
     assert [w.message for w in model.warnings] == ["v_A reads v_B from the previous row; not translated, it is NULL in the SQL"]
 
 
+def test_integer_targets_round_half_away_from_zero(tmp_path):
+    """Oracle NUMBER(p,0) rounds 4.5 to 5; DuckDB's cast from double would give 4 (half to even)."""
+    x = Export()
+    x.source("ORDERS", [("ID", "number(p,s)", 9, 0), ("TAX_CENTS", "number", 15, 0)])
+    x.source_qualifier("SQ_ORDERS", "ORDERS")
+    x.transformation(
+        "EXP_ORDERS",
+        "Expression",
+        [
+            port("ID", "INPUT/OUTPUT", "integer"),
+            port("TAX_CENTS", "INPUT", "decimal"),
+            port("TAX_DOLLARS", "OUTPUT", "decimal", expr="TAX_CENTS / 100"),  # a double in DuckDB
+        ],
+    )
+    x.connect("SQ_ORDERS", "EXP_ORDERS", ["ID", "TAX_CENTS"])
+    x.target("OUT", [("ID", "number(p,s)", 9, 0), ("TAX", "number", 15, 0), ("TAX_EXACT", "number(p,s)", 12, 2)])
+    x.connect("EXP_ORDERS", "OUT", {"ID": "ID", "TAX_DOLLARS": "TAX"})
+    x.connect("EXP_ORDERS", "OUT", {"TAX_DOLLARS": "TAX_EXACT"})
+    orders = "select * from (values (1, 450), (2, 550), (3, -450), (4, 250), (5, 449)) t(id, tax_cents)"
+    rows, types, model = run(x.read(tmp_path), "OUT", {"orders": orders})
+
+    assert [(r[0], r[1]) for r in rows] == [(1, 5), (2, 6), (3, -5), (4, 3), (5, 4)]
+    assert types["tax"] == "BIGINT"
+    assert "cast(round(exp_orders.tax_dollars) as bigint) as tax" in model.sql
+    assert "cast(exp_orders.id as integer) as id" in model.sql  # integer port: plain cast
+    assert "cast(exp_orders.tax_dollars as decimal(12,2)) as tax_exact" in model.sql  # double -> decimal already rounds half away from zero
+
+
 # ------------------------------------------------------------ input defaults
 
 
@@ -321,16 +350,35 @@ def test_other_transformations_are_unsupported_for_now(tmp_path):
 
 # ------------------------------------------------------------ the sample export, on the jaffle-shop seeds
 
-SEEDS = Path(__file__).resolve().parents[1] / "reference" / "jaffle-shop" / "seeds" / "jaffle-data"
-
-
-def test_sample_models_run_on_seeds(sample_repo):
-    """The targets that only need SQ + Expression, built in dependency order on the raw seeds."""
+@pytest.fixture
+def seeded(sample_repo):
+    """DuckDB with the RAW sources loaded from the jaffle-shop seeds, typed from the XML."""
     if not SEEDS.is_dir():
         pytest.skip("jaffle-shop seeds missing; run ./scripts/fetch_reference.sh")
     con = duckdb.connect()
-    for csv in SEEDS.glob("raw_*.csv"):
-        con.execute(f"create table {csv.stem} as select * from read_csv('{csv}')")
+    assert load_sources(con, sample_repo) == [
+        "raw_customers", "raw_items", "raw_orders", "raw_products", "raw_stores", "raw_supplies"
+    ]  # fmt: skip
+    return con
+
+
+def test_seeds_are_typed_from_the_xml(sample_repo, seeded):
+    types = dict(seeded.sql("select column_name, data_type from duckdb_columns() where table_name = 'raw_supplies'").fetchall())
+    assert types == {"id": "VARCHAR", "name": "VARCHAR", "cost": "BIGINT", "perishable": "VARCHAR", "sku": "VARCHAR"}
+
+    # The trap from the analysis: PERISHABLE holds 'True'/'False', the XML compares it with 'Y'/'1',
+    # so IS_PERISHABLE is always 0. With CSV auto-detection (BOOLEAN), DuckDB's true = 'Y' would make it 1.
+    expr = sample_repo.mapping("m_FL_JS_STAGING_FULL").transformation_of("EXP_SUPPLIES").port("IS_PERISHABLE").expression
+    is_perishable = to_sql(parse(expr))
+    typed = seeded.sql(f"select sum({is_perishable}) from raw_supplies").fetchall()[0][0]
+    sniffed = duckdb.sql(f"select sum({is_perishable}) from read_csv('{SEEDS / 'raw_supplies.csv'}')").fetchall()[0][0]
+    assert typed == 0
+    assert sniffed > 0
+
+
+def test_sample_models_run_on_seeds(sample_repo, seeded):
+    """The targets that only need SQ + Expression, built in dependency order on the raw seeds."""
+    con = seeded
 
     warnings, counts = {}, {}
     for mapping, target in [

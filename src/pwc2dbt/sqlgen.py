@@ -270,9 +270,22 @@ class _ModelBuilder:
         wired = {c.to_port: c.from_port for c in self.incoming[inst.name]}
         columns = []
         for col in table.columns:
-            value = f"{ident(up)}.{ident(wired[col.name])}" if col.name in wired else "null"
-            columns.append(f"cast({value} as {duckdb_type(col)}) as {ident(col.name)}")
+            type_ = duckdb_type(col)
+            if col.name not in wired:
+                columns.append(f"cast(null as {type_}) as {ident(col.name)}")
+                continue
+            value = f"{ident(up)}.{ident(wired[col.name])}"
+            if type_ in ("integer", "bigint") and self._fractional(up, wired[col.name]):
+                # Oracle NUMBER(p,0) rounds half away from zero, like DuckDB's round(); a plain
+                # cast from double rounds half to even (4.5 -> 4).
+                value = f"round({value})"
+            columns.append(f"cast({value} as {type_}) as {ident(col.name)}")
         return _select(columns, ident(up), indent="    ")
+
+    def _fractional(self, instance: str, port: str) -> bool:
+        """Whether a wired value may have a fraction: its port is decimal or double."""
+        t = self.m.transformation_of(instance)
+        return t.port(port).datatype.lower() in ("decimal", "double", "real")
 
 
 # ---------------------------------------------------------------- helpers
