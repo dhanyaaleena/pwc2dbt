@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pwc2dbt"
+version = "0.1.0"
+description = "Convert Informatica PowerCenter mapping XML exports into dbt models (DuckDB)"
+requires-python = ">=3.12"
+dependencies = []  # stdlib only: xml.etree, graphlib, argparse
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+validate = ["dbt-duckdb>=1.9"]  # only for running generated projects against the jaffle-shop seeds
+
+[project.scripts]
+pwc2dbt = "pwc2dbt.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
