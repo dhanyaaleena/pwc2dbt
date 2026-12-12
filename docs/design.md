@@ -56,6 +56,8 @@ These run on the IR. Each prints `WARN [mapping/instance] …` and is collected 
 
 `sqlgen` raises the warnings that come up while translating (skipped NULLs, two-digit years, previous-row variables, unconnected groups); `checks.py` runs the first three on the IR. Each model lists both, for the instances it is built from, at the top of its SQL and in the report.
 
+Warnings don't follow the data across mappings. A model's instances are the ones in its own mapping, so a later model that reads a target through `ref()` doesn't get that target's warnings. The swapped wires are flagged on `stg_orders`, but `customers.lifetime_spend`, built from it in the core mapping, comes out 100 times too big with no warning of its own. Carrying warnings along would mean following `ref()`s from model to model, which isn't built.
+
 ## 5. What isn't supported
 Lookups, Sequence Generator, Update Strategy, Normalizer, Rank, Stored Procedure, Java/Custom transformations (other than Union), mapplets, SQL overrides (SQ `Sql Query`, user-defined joins, Source Filter: all SQL in the source database's dialect), joiners with non-equality conditions, `ABORT` input defaults, and session-level overrides (except the target pre-SQL truncate, which maps to `table`). Workflow logic and Command tasks are ignored. Intermediate port precision is ignored; only target types are applied.
 
