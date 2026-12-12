@@ -11,6 +11,7 @@ I didn't take the agent's analysis on trust, so I checked its main claims agains
 | 5 | DuckDB's double → integer rounding | half to even; 9 orders differ from Oracle | `round()` before casting into integer columns |
 | 6 | Seed column types | `perishable` sniffed as BOOLEAN, and `true = 'Y'` is true | seeds loaded with the XML's source types |
 | 7 | One order traced by hand through `STG_ORDERS` | expected values written down before the model existed | hand check for the staging model |
+| 8 | A second agent reviewing the whole repo | 7 errors in the finished converter: 3 bugs, 4 minor | each fixed, with a test |
 
 ## 1. The XML says what the analysis says
 
@@ -150,3 +151,23 @@ Before the `STG_ORDERS` model existed, I worked out what one row should contain.
 | `order_total_cents` | number(12,2) | 7.42 | 7.42 |
 
 The swap sends 0.42 into a column with no decimal places, so the tax disappears from `tax_paid_cents`. This one row tests the expressions, the wiring and the casts together.
+
+## 8. A second agent reviews the finished converter
+
+Once the converter was done, I had a separate agent review the whole repo. It hadn't written any of the code, and it had to reproduce every finding before reporting it. I re-ran the three bugs myself. All seven are errors the building agent made. None of them shows up on the sample export, which is why the tests and the jaffle-shop comparison didn't catch them.
+
+| # | Error | Effect |
+|---|---|---|
+| 1 | A constant default on a joiner input port was applied after the outer join | an unmatched row got the default in the missing side's columns, instead of NULL |
+| 2 | Two instances of one target in a mapping (e.g. two router groups into the same table) were treated as bad input | no project written, exit 1 |
+| 3 | Names in `sources.yml` and `dbt_project.yml` were written unquoted, and an empty `OWNERNAME` (normal for flat files) was used as the schema | a column named `NO` reads as `False` and an empty owner as `null`, so `dbt parse` fails for the whole project while the converter exits 0 |
+| 4 | The swapped-wires check flagged a plain rename like `o_NAME -> NAME` whenever the step also has a `NAME` port | a false warning |
+| 5 | A `{` in a string literal or a warning went into the model as is | dbt's Jinja reads `{#`, `{{` or `{%` and breaks the SQL |
+| 6 | `convert` left models from an earlier run in `--out` | dbt builds stale models that aren't in the report |
+| 7 | A date parameter default with more than 6 fractional digits couldn't be read | every model using it became a stub |
+
+Each fix came with a test that fails on the code from before the fix and passes after it:
+
+```bash
+.venv/bin/pytest -k "outer_join_adds or fills_a_null_input or two_instances or quoted_and_a_source or renamed_output or braces or rerun_removes or nanoseconds"
+```

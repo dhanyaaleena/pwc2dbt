@@ -144,6 +144,22 @@ def test_straight_wires_and_renames_are_fine(tmp_path):
     assert findings(tmp_path, wired({"ID": "ORDER_ID", "DOLLARS": "DOLLARS", "CENTS": "CENTS"})) == []
 
 
+def test_renamed_output_into_a_column_named_like_another_port_is_fine(tmp_path):
+    """EXP has TOTAL and a cleaned-up copy, DOLLARS; only the copy goes in as TOTAL."""
+    x = Export()
+    x.source("ORDERS", [("ID", "number(p,s)", 9, 0), ("TOTAL", "number(p,s)", 9, 0)])
+    x.source_qualifier("SQ_ORDERS", "ORDERS")
+    x.transformation(
+        "EXP",
+        "Expression",
+        [port("ID", "INPUT/OUTPUT", "decimal"), port("TOTAL", "INPUT/OUTPUT", "decimal"), port("DOLLARS", "OUTPUT", "decimal", expr="TOTAL / 100")],
+    )
+    x.connect("SQ_ORDERS", "EXP", ["ID", "TOTAL"])
+    x.target("OUT", [("ID", "number(p,s)", 9, 0), ("TOTAL", "number(p,s)", 9, 2)])
+    x.connect("EXP", "OUT", {"ID": "ID", "DOLLARS": "TOTAL"})
+    assert findings(tmp_path, x) == []
+
+
 # ------------------------------------------------------------ overwritten variables
 
 

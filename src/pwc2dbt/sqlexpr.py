@@ -56,6 +56,14 @@ def quote(text: str) -> str:
     return "'" + text.replace("'", "''") + "'"
 
 
+def _string_literal(text: str) -> str:
+    """A string literal for the model. dbt reads the model as Jinja, so `{{`, `{%` and `{#` inside a
+    literal would be taken as Jinja: each `{` goes in a literal of its own (`'a' || '{' || '#b'`)."""
+    if "{" not in text:
+        return quote(text)
+    return "(" + " || '{' || ".join(quote(piece) for piece in text.split("{")) + ")"
+
+
 def _no_params(name: str) -> str:
     raise Unsupported(f"no value given for parameter {name}")
 
@@ -110,7 +118,7 @@ class _Emitter:
     def emit(self, node: Node) -> str:
         match node:
             case Literal(kind="string", value=v):
-                return quote(v)
+                return _string_literal(v)
             case Literal(kind="number", value=v):
                 return v
             case Literal(kind="null"):
@@ -304,10 +312,15 @@ def _jinja_var(name: str, default: str | None, raw: bool = False) -> str:
 
 
 def _iso_datetime(p: Parameter) -> str:
-    """PowerCenter writes date defaults as MM/DD/YYYY HH24:MI:SS[.fraction]."""
+    """PowerCenter writes date defaults as MM/DD/YYYY HH24:MI:SS[.fraction], with up to 9 fractional
+    digits. Python (and DuckDB's timestamp) stop at microseconds, so the rest is cut off."""
+    text = p.default.strip()
+    if "." in text:
+        whole, fraction = text.split(".", 1)
+        text = f"{whole}.{fraction[:6]}"
     for fmt in ("%m/%d/%Y %H:%M:%S.%f", "%m/%d/%Y %H:%M:%S", "%m/%d/%Y"):
         try:
-            return datetime.strptime(p.default.strip(), fmt).isoformat(sep=" ")
+            return datetime.strptime(text, fmt).isoformat(sep=" ")
         except ValueError:
             continue
     raise Unsupported(f"parameter {p.name}: can't read date default {p.default!r}")

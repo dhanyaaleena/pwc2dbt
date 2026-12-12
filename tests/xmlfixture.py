@@ -65,6 +65,10 @@ class Export:
         self._fields(el, "TARGETFIELD", columns)
         self._instance(name, "TARGET", "Target Definition")
 
+    def target_instance(self, name: str, instance: str) -> None:
+        """Another instance of a target defined earlier."""
+        self._instance(instance, "TARGET", "Target Definition", ref_name=name)
+
     def transformation(
         self,
         name: str,

@@ -33,15 +33,20 @@ class Resolver:
     param: Callable[[Parameter], str] = dbt_var
 
 
+def source_schema(table: Table) -> str:
+    """The schema a source is read from: its owner, or its DBD name when it has none (flat files)."""
+    return (table.owner or table.dbd).lower()
+
+
 def dbt_resolver(repo: Repository) -> Resolver:
-    """A source with the same name as a target in the export is `ref()`, the rest `source(owner, name)`."""
+    """A source with the same name as a target in the export is `ref()`, the rest `source(schema, name)`."""
     targets = {name.lower() for name in repo.targets}
 
     def relation(table: Table) -> str:
         name = table.name.lower()
         if name in targets:
             return f"{{{{ ref({quote(name)}) }}}}"
-        return f"{{{{ source({quote(table.owner.lower())}, {quote(name)}) }}}}"
+        return f"{{{{ source({quote(source_schema(table))}, {quote(name)}) }}}}"
 
     return Resolver(relation)
 
@@ -53,9 +58,11 @@ class Model:
     warnings: list[Finding] = field(default_factory=list)
 
 
-def generate_model(repo: Repository, mapping: Mapping, target_instance: str, resolver: Resolver) -> Model:
-    """SQL for the target instance `target_instance` of `mapping`. Raises Unsupported."""
-    return _ModelBuilder(repo, mapping, resolver).build(target_instance)
+def generate_model(repo: Repository, mapping: Mapping, target_instances: list[str], resolver: Resolver) -> Model:
+    """SQL for the instances of one target table in `mapping`. With several (e.g. two router groups
+    loading the same table), each instance's rows go in: their selects are joined with `union all`.
+    Raises Unsupported."""
+    return _ModelBuilder(repo, mapping, resolver).build(target_instances)
 
 
 def duckdb_type(col: Column) -> str:
@@ -93,11 +100,16 @@ class _ModelBuilder:
             self.incoming[c.to_instance].append(c)
             self.outgoing[c.from_instance].append(c)
 
-    def build(self, target: str) -> Model:
-        inst = self.m.instances.get(target)
-        if inst is None or inst.kind != "target":
-            raise ValueError(f"{self.m.name}: {target} is not a target instance")
-        self.members = self.m.upstream(target) | {target}
+    def build(self, targets: list[str]) -> Model:
+        insts = [self.m.instances.get(name) for name in targets]
+        for name, inst in zip(targets, insts):
+            if inst is None or inst.kind != "target":
+                raise ValueError(f"{self.m.name}: {name} is not a target instance")
+        if len({inst.ref_name for inst in insts}) != 1:
+            raise ValueError(f"{self.m.name}: {targets} are instances of different targets")
+        self.members = set(targets)
+        for name in targets:
+            self.members |= self.m.upstream(name)
         self.counter_sorter = self._counter_sorters()
 
         ctes: list[tuple[str, str]] = []
@@ -127,8 +139,9 @@ class _ModelBuilder:
                 raise Unsupported(f"{i.transformation_type} transformation {name} is not supported yet")
 
         parts = [f"{ident(name)} as (\n{body}\n)" for name, body in ctes]
-        sql = ("with\n\n" + ",\n\n".join(parts) + "\n\n" if parts else "") + self._target_select(inst) + "\n"
-        return Model(inst.ref_name.lower(), sql, self.warnings)
+        selects = "\n\nunion all\n\n".join(self._target_select(inst) for inst in insts)
+        sql = ("with\n\n" + ",\n\n".join(parts) + "\n\n" if parts else "") + selects + "\n"
+        return Model(insts[0].ref_name.lower(), sql, self.warnings)
 
     # ------------------------------------------------------------ graph
 
@@ -337,12 +350,12 @@ class _ModelBuilder:
             raise Unsupported(f"{inst.name}: join type {join_type!r}")
 
         upstream = self._join_sides(inst, t)
-        values = self._join_inputs(inst, t)
+        values, relations = self._join_inputs(inst, t, upstream)
         on = self._join_condition(inst, t, values)
         left, join, right = self._JOINS[join_type]
         source = (
-            f"{upstream[left]} as {left}\n"
-            f"    {join} {upstream[right]} as {right}\n"
+            f"{relations[left]} as {left}\n"
+            f"    {join} {relations[right]} as {right}\n"
             f"        on " + "\n        and ".join(on)
         )
         needed = self._needed_outputs(inst)
@@ -363,22 +376,40 @@ class _ModelBuilder:
             upstream[side] = ups.pop()
         return upstream
 
-    def _join_inputs(self, inst: Instance, t: Transformation) -> dict[str, str]:
-        """{PORT: sql} for the joiner's input ports, read as master.x / detail.x."""
+    def _join_inputs(self, inst: Instance, t: Transformation, upstream: dict[str, str]) -> tuple[dict[str, str], dict[str, str]]:
+        """{PORT: sql} for the joiner's input ports, read as master.x / detail.x, and {side: what it joins}.
+
+        A constant default on an input port (it lets NULL keys join, as the PowerCenter docs suggest)
+        replaces a NULL input, so it has to be applied before the join: that side joins a subquery.
+        Rows an outer join adds keep NULL on the missing side."""
         wired = {c.to_port.upper(): c for c in self.incoming[inst.name]}
-        values: dict[str, str] = {}
+        defaults: dict[str, str] = {}  # PORT -> default value
         for p in t.ports:
-            if not p.is_input:
-                continue
-            c = wired.get(p.name.upper())
-            value = f"{_side(p)}.{ident(c.from_port)}" if c else "null"
-            default = _parse_default(p.default_value)
+            default = _parse_default(p.default_value) if p.is_input else None
             if isinstance(default, Call) and default.name in ("ERROR", "ABORT"):
                 raise Unsupported(f"{default.name} default on joiner port {inst.name}.{p.name}")
-            if default is not None:  # a constant: lets NULL keys join, as the PowerCenter docs suggest
-                value = f"coalesce({value}, {self._sql(inst, default, _no_refs(inst, p.name))})"
-            values[p.name.upper()] = value
-        return values
+            if default is not None:
+                defaults[p.name.upper()] = self._sql(inst, default, _no_refs(inst, p.name))
+
+        values: dict[str, str] = {}
+        relations = dict(upstream)
+        for side in ("master", "detail"):
+            ports = [p for p in t.ports if p.is_input and _side(p) == side]
+            if not any(p.name.upper() in defaults for p in ports):
+                for p in ports:
+                    c = wired.get(p.name.upper())
+                    values[p.name.upper()] = f"{side}.{ident(c.from_port)}" if c else "null"
+                continue
+            columns = []
+            for p in ports:
+                c = wired.get(p.name.upper())
+                value = f"{upstream[side]}.{ident(c.from_port)}" if c else "null"
+                if p.name.upper() in defaults:
+                    value = f"coalesce({value}, {defaults[p.name.upper()]})"
+                columns.append(_alias(value, p.name))
+                values[p.name.upper()] = f"{side}.{ident(p.name)}"
+            relations[side] = f"(select {', '.join(columns)} from {upstream[side]})"
+        return values, relations
 
     def _join_condition(self, inst: Instance, t: Transformation, values: dict[str, str]) -> list[str]:
         """The ON clause: one or more `master_port = detail_port`, ANDed. NULL keys never match, as in SQL."""

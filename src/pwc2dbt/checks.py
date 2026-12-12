@@ -2,7 +2,7 @@
 
 - Outer join direction: NULL handling (`ISNULL(x)`, or a constant default on an input port) on a
   value that comes from the side an outer join keeps, where the join never makes it NULL.
-- Swapped wires: a connector `A.x -> B.y` where A also has an output port named y.
+- Swapped wires: a connector `A.x -> B.y` where A's port y is also wired into B.
 - Overwritten variable: `v = P` is set before a later variable compares v with P, so the comparison
   is always true (variables are evaluated in port order).
 
@@ -135,14 +135,16 @@ def _isnull_refs(node: Node) -> list[str]:
 
 
 def _swapped_wires(m: Mapping) -> list[Finding]:
-    """One finding per (from, to) instance pair, listing its suspicious connectors."""
+    """One finding per (from, to) instance pair, listing its suspicious connectors. A plain rename
+    (`o_NAME -> NAME`, where A's own NAME port isn't wired into B) is fine."""
+    wired: dict[tuple[str, str], set[str]] = {}  # (from, to) -> the from ports wired between them
+    for c in m.connectors:
+        wired.setdefault((c.from_instance, c.to_instance), set()).add(c.from_port.upper())
     pairs: dict[tuple[str, str], list[str]] = {}
     for c in m.connectors:
         if c.from_port.upper() == c.to_port.upper() or m.instances[c.from_instance].kind != "transformation":
             continue
-        t = m.transformation_of(c.from_instance)
-        other = _port(t, c.to_port)
-        if other is not None and other.is_output:
+        if c.to_port.upper() in wired[(c.from_instance, c.to_instance)]:
             pairs.setdefault((c.from_instance, c.to_instance), []).append(f"{c.from_port} -> {c.to_port}")
     return [
         Finding(

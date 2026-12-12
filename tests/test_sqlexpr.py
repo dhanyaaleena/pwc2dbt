@@ -155,6 +155,19 @@ def test_dbt_var():
         dbt_var(Parameter("$$D", "date/time", "2025-12-31"))
 
 
+def test_dbt_var_date_with_nanoseconds():
+    """PowerCenter date/time has 9 fractional digits; Python and DuckDB stop at 6."""
+    run_date = Parameter("$$RUN_DATE", "date/time", "12/31/2025 08:30:00.123456789")
+    assert dbt_var(run_date) == """cast('{{ var("run_date", "2025-12-31 08:30:00.123456") }}' as timestamp)"""
+
+
+def test_braces_in_string_literals_are_kept_out_of_jinja():
+    """dbt reads the model as Jinja: `{#` in a literal would start a Jinja comment."""
+    text = sql("'{#' || x || '{{y}}'")
+    assert "{#" not in text and "{{" not in text and "{%" not in text
+    assert evaluate("'{#' || x || '{{y}}'", [("'a'",)]) == "{#a{{y}}"
+
+
 # ------------------------------------------------------------ evaluated in DuckDB
 
 

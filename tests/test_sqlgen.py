@@ -23,7 +23,7 @@ CUSTOMER_ROWS = "select * from (values (1, 'ann', 150.00), (2, 'bob', 20.50), (n
 
 def run(repo, target: str, tables: dict[str, str]):
     """Generate the model for `target`, run it in DuckDB over `tables` (name -> select), return rows and types."""
-    model = generate_model(repo, repo.mappings[0], target, PLAIN)
+    model = generate_model(repo, repo.mappings[0], [target], PLAIN)
     con = duckdb.connect()
     for name, select in tables.items():
         con.execute(f"create table {name} as {select}")
@@ -102,7 +102,7 @@ def test_source_qualifier_distinct_and_overrides(tmp_path):
     x.connect("SQ_CUSTOMERS", "NAMES", ["NAME"])
     repo = x.read(tmp_path)
     with pytest.raises(Unsupported, match="Sql Query on SQ_CUSTOMERS"):
-        generate_model(repo, repo.mappings[0], "NAMES", PLAIN)
+        generate_model(repo, repo.mappings[0], ["NAMES"], PLAIN)
 
 
 # ------------------------------------------------------------ expression
@@ -311,7 +311,7 @@ def test_counter_after_a_distinct_sorter_is_unsupported(tmp_path):
     x = counter_export(SAMPLE_COUNTER, {"KEY": "ASCENDING"}, {"Distinct": "YES"})
     repo = x.read(tmp_path)
     with pytest.raises(Unsupported, match="a counter after the distinct sorter SRT"):
-        generate_model(repo, repo.mappings[0], "OUT", PLAIN)
+        generate_model(repo, repo.mappings[0], ["OUT"], PLAIN)
 
 
 def test_integer_targets_round_half_away_from_zero(tmp_path):
@@ -340,6 +340,30 @@ def test_integer_targets_round_half_away_from_zero(tmp_path):
     assert "cast(round(exp_orders.tax_dollars) as bigint) as tax" in model.sql
     assert "cast(exp_orders.id as integer) as id" in model.sql  # integer port: plain cast
     assert "cast(exp_orders.tax_dollars as decimal(12,2)) as tax_exact" in model.sql  # double -> decimal already rounds half away from zero
+
+
+def two_instances_export() -> Export:
+    """Rich customers into DIM, every customer into DIM1: two instances of the target table DIM."""
+    x = customers_export()
+    ports = [port("ID", "INPUT/OUTPUT", "decimal"), port("NAME"), port("BALANCE", "INPUT/OUTPUT", "decimal")]
+    x.transformation("FIL_RICH", "Filter", ports, {"Filter Condition": "BALANCE > 100"})
+    x.connect("SQ_CUSTOMERS", "FIL_RICH", ["ID", "NAME", "BALANCE"])
+    x.target("DIM", [("ID", "number(p,s)", 9, 0), ("NAME", "varchar2", 50, 0)])
+    x.connect("FIL_RICH", "DIM", ["ID", "NAME"])
+    x.target_instance("DIM", "DIM1")
+    x.connect("SQ_CUSTOMERS", "DIM1", ["ID", "NAME"])
+    return x
+
+
+def test_two_instances_of_one_target_load_both_sets_of_rows(tmp_path):
+    repo = two_instances_export().read(tmp_path)
+    model = generate_model(repo, repo.mappings[0], ["DIM", "DIM1"], PLAIN)
+    con = duckdb.connect()
+    con.execute(f"create table customers as {CUSTOMER_ROWS}")
+    rows = sorted(con.sql(model.sql).fetchall(), key=str)
+    assert rows == [(1, "ann"), (1, "ann"), (2, "bob"), (None, "cy")]
+    assert model.name == "dim"
+    assert "\nfrom fil_rich\n\nunion all\n\nselect\n" in model.sql
 
 
 # ------------------------------------------------------------ joiner
@@ -407,6 +431,23 @@ def test_constant_default_lets_null_keys_join(tmp_path):
     assert set(rows) == {("m1", "d1"), ("m null", "d null")}
 
 
+def test_default_applies_to_inputs_not_to_rows_the_outer_join_adds(tmp_path):
+    """A default replaces a NULL input value. A detail row with no master still gets NULL master ports."""
+    x = joiner_export("Master Outer Join")
+    x.mapping.find("TRANSFORMATION[@NAME='JNR']/TRANSFORMFIELD[@NAME='M_LABEL']").set("DEFAULTVALUE", "'UNKNOWN'")
+    rows, _, model = run(x.read(tmp_path), "OUT", JOIN_TABLES)
+    assert set(rows) == {("m1", "d1"), (None, "d3 only"), (None, "d null")}
+    assert "left join (select sq_masters.k as m_k, coalesce(sq_masters.label, 'UNKNOWN') as m_label from sq_masters) as master" in model.sql
+
+
+def test_default_on_the_master_side_fills_a_null_input(tmp_path):
+    x = joiner_export("Master Outer Join")
+    x.mapping.find("TRANSFORMATION[@NAME='JNR']/TRANSFORMFIELD[@NAME='M_LABEL']").set("DEFAULTVALUE", "'UNKNOWN'")
+    tables = {**JOIN_TABLES, "masters": "select * from (values (1, null)) t(k, label)"}
+    rows, _, _ = run(x.read(tmp_path), "OUT", tables)
+    assert ("UNKNOWN", "d1") in rows and (None, "d3 only") in rows
+
+
 def test_case_insensitive_join_and_several_conditions(tmp_path):
     x = joiner_export(condition="M_LABEL = LABEL AND M_K = K", attributes={"Case Sensitive String Comparison": "NO"})
     tables = {
@@ -430,7 +471,7 @@ def test_case_insensitive_join_and_several_conditions(tmp_path):
 def test_unsupported_join_conditions(tmp_path, condition, message):
     repo = joiner_export(condition=condition).read(tmp_path)
     with pytest.raises(Unsupported, match=message):
-        generate_model(repo, repo.mappings[0], "OUT", PLAIN)
+        generate_model(repo, repo.mappings[0], ["OUT"], PLAIN)
 
 
 # ------------------------------------------------------------ sorter, router, union
@@ -638,14 +679,14 @@ def test_aggregator_unsupported_ports(tmp_path, extra, message):
     x = aggregator_export(ports, ["CUSTOMER_ID", extra[0]["NAME"]], [("CUSTOMER_ID", "varchar2", 36, 0), (extra[0]["NAME"], "varchar2", 36, 0)])
     repo = x.read(tmp_path)
     with pytest.raises(Unsupported, match=message):
-        generate_model(repo, repo.mappings[0], "OUT", PLAIN)
+        generate_model(repo, repo.mappings[0], ["OUT"], PLAIN)
 
 
 def test_aggregator_needs_a_group_by_port(tmp_path):
     x = aggregator_export([agg_port("N", "COUNT(*)", "integer"), port("AMOUNT", "INPUT", "decimal")], ["N"], [("N", "number(p,s)", 9, 0)])
     repo = x.read(tmp_path)
     with pytest.raises(Unsupported, match="aggregator AGG has no group-by ports"):
-        generate_model(repo, repo.mappings[0], "OUT", PLAIN)
+        generate_model(repo, repo.mappings[0], ["OUT"], PLAIN)
 
 
 def test_aggregate_function_outside_an_aggregator(tmp_path):
@@ -656,7 +697,7 @@ def test_aggregate_function_outside_an_aggregator(tmp_path):
     x.connect("EXP", "DIM", ["X"])
     repo = x.read(tmp_path)
     with pytest.raises(Unsupported, match="aggregate function SUM outside an Aggregator"):
-        generate_model(repo, repo.mappings[0], "DIM", PLAIN)
+        generate_model(repo, repo.mappings[0], ["DIM"], PLAIN)
 
 
 # ------------------------------------------------------------ input defaults
@@ -723,7 +764,7 @@ def test_abort_default_is_unsupported(tmp_path):
     x.connect("EXP", "DIM", ["ID"])
     repo = x.read(tmp_path)
     with pytest.raises(Unsupported, match=r"ABORT default on EXP\.ID"):
-        generate_model(repo, repo.mappings[0], "DIM", PLAIN)
+        generate_model(repo, repo.mappings[0], ["DIM"], PLAIN)
 
 
 # ------------------------------------------------------------ parameters, unsupported
@@ -739,7 +780,7 @@ def test_parameter(tmp_path):
     repo = x.read(tmp_path)
     rows, _, _ = run(repo, "DIM", {"customers": CUSTOMER_ROWS})
     assert {r[1].isoformat() for r in rows} == {"2025-12-31T00:00:00"}
-    dbt_sql = generate_model(repo, repo.mappings[0], "DIM", dbt_resolver(repo)).sql
+    dbt_sql = generate_model(repo, repo.mappings[0], ["DIM"], dbt_resolver(repo)).sql
     assert """date_trunc('day', cast('{{ var("run_date", "2025-12-31 00:00:00") }}' as timestamp)) as run_day""" in dbt_sql
     assert "from {{ source('raw', 'customers') }}" in dbt_sql
 
@@ -763,7 +804,7 @@ def test_bad_expressions(tmp_path, ports, message):
     x.connect("EXP", "DIM", ["ID", "X"])
     repo = x.read(tmp_path)
     with pytest.raises(Unsupported, match=message):
-        generate_model(repo, repo.mappings[0], "DIM", PLAIN)
+        generate_model(repo, repo.mappings[0], ["DIM"], PLAIN)
 
 
 def filter_export(condition: str, id_default: str | None = None) -> Export:
@@ -815,7 +856,7 @@ def test_other_transformations_are_unsupported(tmp_path):
     x.connect("LKP_X", "DIM", ["ID"])
     repo = x.read(tmp_path)
     with pytest.raises(Unsupported, match="Lookup Procedure transformation LKP_X is not supported yet"):
-        generate_model(repo, repo.mappings[0], "DIM", PLAIN)
+        generate_model(repo, repo.mappings[0], ["DIM"], PLAIN)
 
 
 # ------------------------------------------------------------ the sample export, on the jaffle-shop seeds
@@ -865,7 +906,7 @@ def test_sample_models_run_on_seeds(sample_repo, seeded):
         ("m_FL_JS_MARTS_CORE", "ORDERS"),  # items aggregated per order, master outer, counter after a sorter
         ("m_FL_JS_MARTS_ENRICHED", "STORE_DAILY_KPIS"),  # sorters, variables, aggregator, outer join + filter
     ]:
-        model = generate_model(sample_repo, sample_repo.mapping(mapping), target, PLAIN)
+        model = generate_model(sample_repo, sample_repo.mapping(mapping), [target], PLAIN)
         con.execute(f"create table {model.name} as {model.sql}")
         counts[model.name] = con.sql(f"select count(*) from {model.name}").fetchall()[0][0]
         warnings[model.name] = [str(w) for w in model.warnings]

@@ -39,7 +39,7 @@ Tests, and the comparison with jaffle-shop:
 ## Assumptions
 
 - **Literal, not intended.** The SQL does what the XML wires up, even where it is clearly a mistake (swapped cents/dollars columns, backwards outer joins, variable ports in the wrong order). These are flagged as warnings, never fixed.
-- **One model per target.** A source that is also a target in the export becomes `ref()`; every other source becomes `source(owner, table)`. The match is by table name only, so a source in another schema that happens to share a target's name would be wired to that model by mistake.
+- **One model per target.** Several instances of one target in a mapping are combined with `union all`; a target loaded by two mappings is an error. A source that is also a target in the export becomes `ref()`; every other source becomes `source(owner, table)`, or `source(dbd, table)` when it has no owner (flat files). The match is by table name only, so a source in another schema that happens to share a target's name would be wired to that model by mistake.
 - **DuckDB types from the Oracle target definitions.** `number(p,0)` becomes integer/bigint, `date` becomes timestamp, names are lowercased, 1/0 flags stay integers. Only the target column types are applied.
 - **Seeds are typed from the XML `SOURCE` definitions**, not sniffed from the CSV.
 - **`$$RUN_DATE`** becomes `var('run_date')`, defaulting to the value in the XML.
