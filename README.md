@@ -29,12 +29,30 @@ cp reference/jaffle-shop/seeds/jaffle-data/raw_*.csv out/seeds/
 (cd out && ../.venv/bin/dbt seed --profiles-dir . && ../.venv/bin/dbt build --profiles-dir .)
 ```
 
+To browse the result (the lineage graph from sources to marts, each model's SQL and its columns), run dbt's docs site. It keeps running until you stop it with Ctrl+C:
+
+```bash
+(cd out && ../.venv/bin/dbt docs generate --profiles-dir . && ../.venv/bin/dbt docs serve --profiles-dir .)
+```
+
 Tests, and the comparison with jaffle-shop:
 
 ```bash
 .venv/bin/pytest                              # tests using the sample XML or seeds skip without reference/
 .venv/bin/python scripts/compare_jaffle.py    # rewrites docs/jaffle-comparison.md
 ```
+
+## Checking it worked
+
+On the sample export, the three steps above should give:
+
+| Step | Success |
+|---|---|
+| Convert | exit 0, 16 models written, 0 stubbed, 23 warnings (the XML's traps) |
+| `dbt seed` + `dbt build` | `PASS=6`, then `PASS=22`, no errors |
+| `pytest` | all tests pass |
+
+The comparison script is a further check: every difference from jaffle-shop should have a cause in the XML, so it should report 0 unexplained.
 
 ## Assumptions
 
@@ -66,6 +84,7 @@ An unsupported construct turns the whole model into a stub that fails when dbt c
 - **Rows PowerCenter would skip.** A transformation error (bad date string, divide by zero) skips the row in PowerCenter and logs it. In the SQL, a bad date fails the whole model, and `/ 0` gives infinity instead of an error. An `ERROR()` input default drops the row silently, with a warning.
 - **Two-digit years.** `TO_DATE` with `YY`/`RR` picks the century differently in DuckDB (fixed pivot at 69) and PowerCenter (relative to the year the session runs). This raises a warning.
 - **Previous-row counters.** They are only exact if the Sorter keys give a unique row order. With ties, rows with equal keys can be numbered in any order, and that order can change between runs. The design called for a warning when the keys aren't unique, but it was never built.
+- **Warnings don't follow the data.** A warning is only attached to the model of the mapping where the problem is, such as the swapped wires in `stg_orders`. Later models that read it through `ref()` inherit the wrong values without a warning of their own: `customers.lifetime_spend` is 100 times too big, and its model says nothing about why.
 - **Data that isn't shaped like the sample.** In Oracle an empty string is NULL, but not in DuckDB. Values are compared as stored, so the XML's `'Y'`/`'1'` test on a column holding `'True'` is always false, as it is in this export.
 
 ## Docs
