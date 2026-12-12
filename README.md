@@ -2,6 +2,8 @@
 
 Converts an Informatica PowerCenter export (XML) into a dbt project for DuckDB: one model per target table, following the XML's wiring literally. Where the XML looks wrong, the output still does what the XML says, and the converter prints a warning.
 
+On the sample export, all 16 targets convert and `dbt build` passes. Every difference between our staging and core models and jaffle-shop's traces back to something in the XML ([docs/jaffle-comparison.md](docs/jaffle-comparison.md)). The XML has deliberate mistakes in it. The converter copies them on purpose, and prints a warning wherever the XML shows something suspicious (23 warnings on this export).
+
 It has only been tested against one export, the `flowline-pwc-demo` sample. Other exports will likely hit constructs it doesn't handle yet.
 
 ## Running it
@@ -107,13 +109,10 @@ I built this with Claude Code: one agent session wrote the code, and I used anot
 I had another agent session review each step against the XML and the seed data before I moved on. Most of these were caught that way, by re-deriving a number independently or running an edge case in DuckDB. The queries are in [docs/review-checks.md](docs/review-checks.md).
 
 **Wrong facts**
-- **Integer division.** The analysis said integer division truncates in Snowflake. It doesn't; only Postgres truncates. It didn't matter for DuckDB, but it was stated as fact.
-- **Git state.** Mid-session it said the folder wasn't a git repository. There were already 5 commits.
 - **A port count.** It quoted 586 input/output ports with a blank default. I count 580 in the XML; it had added up its own numbers wrong.
 
 **Gaps in the design**
 - **Router.** The first design didn't say how router outputs map back to inputs (`REF_FIELD`), or that group conditions live on the `GROUP` element, not on the ports.
-- **Exit codes.** It used exit code 2 for "model stubbed", which clashes with argparse's usage error.
 - **The counter's sort order.** It ignored the Sorter's case-insensitive and nulls-low settings, although it claimed the translation was exact.
 - **Tests.** There was no test plan, and the end-to-end test would have skipped silently for anyone cloning the repo, because the reference data is git-ignored. That led to `scripts/fetch_reference.sh`.
 
