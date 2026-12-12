@@ -91,7 +91,7 @@ An unsupported construct turns the whole model into a stub that fails when dbt c
 
 ## How I built it with the agent
 
-I built this with Claude Code: one agent session wrote the code, and I used another session to help me review its work. The builder conversation is in [agent-transcript.md](agent-transcript.md). My prompts in it are verbatim; tool output and the model's reasoning are left out.
+I built this with Claude Code: one agent session wrote the code, and I used another session to help me review its work. The specific findings in my prompts (for example the 580 port count, the 9 orders that round differently and DuckDB's year pivot) came from that review session's checks, which are in [docs/review-checks.md](docs/review-checks.md). The builder conversation is in [agent-transcript.md](agent-transcript.md). My prompts in it are verbatim; tool output and the model's reasoning are left out.
 
 ### Process
 
@@ -100,9 +100,9 @@ I built this with Claude Code: one agent session wrote the code, and I used anot
 3. **Small steps.** One piece per prompt: the reader, the expression parser, expressions to SQL, then the transformations one or two at a time. Each step had its own tests and was committed before the next.
 4. **Check the agent's claims.** Short scripts against the XML, the data and DuckDB, kept in [docs/review-checks.md](docs/review-checks.md). Several of them changed the code.
 5. **Run it for real.** `dbt build` on the jaffle-shop seeds, then a script that compares our output with jaffle-shop. Every difference has to trace back to something in the XML ([docs/jaffle-comparison.md](docs/jaffle-comparison.md)).
-6. **Fresh clone.** I followed the README from a fresh clone to make sure the steps work as written.
+6. **Fresh clone.** The review session followed the README from a fresh clone to make sure the steps work as written.
 7. **Simplify.** I asked the agent to list anything over-engineered, chose which changes to make, and required the converted output to stay byte-identical.
-8. **Second review.** A separate agent session that hadn't written the code reviewed the whole repo. Each error it found was fixed with a test.
+8. **Second review.** I had the builder start a subagent that hadn't written the code to review the whole repo. Each error it found was fixed with a test.
 
 ### Where the agent got things wrong
 
@@ -129,7 +129,7 @@ I had another agent session review each step against the XML and the seed data b
 - **Fresh clone.** Following the README from a fresh clone showed that its `cd out` broke the commands after it, and that the comparison doc changed on every run.
 
 **Found by a second review**
-- **Seven errors that don't show on the sample export.** A separate agent session that hadn't written the code reviewed the finished repo. It found, for example, a joiner default applied after the outer join, unquoted names that broke `dbt parse`, a `{` in a string breaking Jinja, and old models left in `--out`. Each was fixed with a test (check 8 in [docs/review-checks.md](docs/review-checks.md)).
+- **Seven errors that don't show on the sample export.** A subagent that hadn't written the code reviewed the finished repo. It found, for example, a joiner default applied after the outer join, unquoted names that broke `dbt parse`, a `{` in a string breaking Jinja, and old models left in `--out`. Each was fixed with a test (check 8 in [docs/review-checks.md](docs/review-checks.md)).
 
 **Caught by the agent's own tests**
 - **Select Distinct.** The Source Qualifier selected every port, not just the wired ones, so `Select Distinct` compared an unwired column. A fixture test caught it.

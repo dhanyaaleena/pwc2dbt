@@ -154,7 +154,7 @@ The swap sends 0.42 into a column with no decimal places, so the tax disappears 
 
 ## 8. A second agent reviews the finished converter
 
-Once the converter was done, I had a separate agent review the whole repo. It hadn't written any of the code, and it had to reproduce every finding before reporting it. I re-ran the three bugs myself. All seven are errors the building agent made. None of them shows up on the sample export, which is why the tests and the jaffle-shop comparison didn't catch them.
+Once the converter was done, I had the builder start a subagent to review the whole repo. It hadn't written any of the code, and it had to reproduce every finding before reporting it. All seven are errors the building agent made. None of them shows up on the sample export, which is why the tests and the jaffle-shop comparison didn't catch them.
 
 | # | Error | Effect |
 |---|---|---|
