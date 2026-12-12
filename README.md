@@ -87,6 +87,75 @@ An unsupported construct turns the whole model into a stub that fails when dbt c
 - **Warnings don't follow the data.** A warning is only attached to the model of the mapping where the problem is, such as the swapped wires in `stg_orders`. Later models that read it through `ref()` inherit the wrong values without a warning of their own: `customers.lifetime_spend` is 100 times too big, and its model says nothing about why.
 - **Data that isn't shaped like the sample.** In Oracle an empty string is NULL, but not in DuckDB. Values are compared as stored, so the XML's `'Y'`/`'1'` test on a column holding `'True'` is always false, as it is in this export.
 
+## How I built it with the agent
+
+I built this with Claude Code: one agent session wrote the code, and I used another session to help me review its work. The builder conversation is in [agent-transcript.md](agent-transcript.md). My prompts in it are verbatim; tool output and the model's reasoning are left out.
+
+### Process
+
+1. **Understand before coding.** I'd never used PowerCenter, so the first prompt asked only for an analysis of the XML, no code ([docs/mapping-analysis.md](docs/mapping-analysis.md)). I checked its main claims against the XML and the seed data before building on it.
+2. **Design first.** A one-page design ([docs/design.md](docs/design.md)). I read it against the XML and sent back the gaps before any converter code was written.
+3. **Small steps.** One piece per prompt: the reader, the expression parser, expressions to SQL, then the transformations one or two at a time. Each step had its own tests and was committed before the next.
+4. **Check the agent's claims.** Short scripts against the XML, the data and DuckDB, kept in [docs/review-checks.md](docs/review-checks.md). Several of them changed the code.
+5. **Run it for real.** `dbt build` on the jaffle-shop seeds, then a script that compares our output with jaffle-shop. Every difference has to trace back to something in the XML ([docs/jaffle-comparison.md](docs/jaffle-comparison.md)).
+6. **Fresh clone.** I followed the README from a fresh clone to make sure the steps work as written.
+7. **Simplify.** I asked the agent to list anything over-engineered, chose which changes to make, and required the converted output to stay byte-identical.
+8. **Second review.** A separate agent session that hadn't written the code reviewed the whole repo. Each error it found was fixed with a test.
+
+### Where the agent got things wrong
+
+I had another agent session review each step against the XML and the seed data before I moved on. Most of these were caught that way, by re-deriving a number independently or running an edge case in DuckDB. The queries are in [docs/review-checks.md](docs/review-checks.md).
+
+**Wrong facts**
+- **Integer division.** The analysis said integer division truncates in Snowflake. It doesn't; only Postgres truncates. It didn't matter for DuckDB, but it was stated as fact.
+- **Git state.** Mid-session it said the folder wasn't a git repository. There were already 5 commits.
+- **A port count.** It quoted 586 input/output ports with a blank default. I count 580 in the XML; it had added up its own numbers wrong.
+
+**Gaps in the design**
+- **Router.** The first design didn't say how router outputs map back to inputs (`REF_FIELD`), or that group conditions live on the `GROUP` element, not on the ports.
+- **Exit codes.** It used exit code 2 for "model stubbed", which clashes with argparse's usage error.
+- **The counter's sort order.** It ignored the Sorter's case-insensitive and nulls-low settings, although it claimed the translation was exact.
+- **Tests.** There was no test plan, and the end-to-end test would have skipped silently for anyone cloning the repo, because the reference data is git-ignored. That led to `scripts/fetch_reference.sh`.
+
+**Semantics that were quietly wrong**
+- **Sources keyed by name only.** In PowerCenter a source is unique per database definition (`DBDNAME`), so a valid export with two `CUSTOMERS` tables would have been rejected.
+- **ERROR defaults.** It planned to ignore all 129 `ERROR(...)` port defaults. 127 are on output ports, where that's fine. 2 are on input/output ports, where the default means "skip rows where this input is NULL". These now become a `NOT NULL` filter at that step's input.
+- **Two-digit years.** `YY` and `RR` both became DuckDB's `%y`, which reads 00–68 as 20xx. PowerCenter splits the century differently for both. It's correct for this data (2024–25), but older dates would be off by a century, so it now warns.
+- **Rounding.** Casting a double to an integer in DuckDB rounds half to even (4.5 → 4). Oracle `NUMBER(p,0)` rounds half away from zero. Because of the swapped wires, dollar values land in an integer column, and 9 orders came out different from Oracle. Fixed with `round()` before the cast.
+- **Seed types.** The test loaded the seeds with auto-detected types, so `perishable` became a BOOLEAN. In DuckDB `true = 'Y'` is true, so the validation would have hidden the `IS_PERISHABLE` trap instead of showing it. Seeds are now typed from the XML's `SOURCE` definitions.
+
+**Found by running it**
+- **Filter.** Neither the design nor my step plan included the Filter transformation. The first full `dbt build` showed `store_daily_kpis` as a stub, which is how it was found.
+- **The README.** The draft claimed tied sort keys are numbered "in an arbitrary but fixed order". Nothing makes it fixed, and the warning for non-unique sort keys that the design promised was never built.
+- **Fresh clone.** Following the README from a fresh clone showed that its `cd out` broke the commands after it, and that the comparison doc changed on every run.
+
+**Found by a second review**
+- **Seven errors that don't show on the sample export.** A separate agent session that hadn't written the code reviewed the finished repo. It found, for example, a joiner default applied after the outer join, unquoted names that broke `dbt parse`, a `{` in a string breaking Jinja, and old models left in `--out`. Each was fixed with a test (check 8 in [docs/review-checks.md](docs/review-checks.md)).
+
+**Caught by the agent's own tests**
+- **Select Distinct.** The Source Qualifier selected every port, not just the wired ones, so `Select Distinct` compared an unwired column. A fixture test caught it.
+
+**What worked well**
+- **The analysis.** Before any code existed, it found every trap in the XML: backwards joins, swapped wires, variable ports in the wrong order, and the `'Y'`/`'1'` test against `True`/`False` data. I checked each claim against the XML and the data, and all of them held.
+
+### The first prompt
+
+> so i have a take home for a product engineer interview. i need to build a tool that converts an informatica powercenter mapping (exported as xml) into an equivalent dbt model. they want the dbt model derived from the xml, not just hardcoding the jaffle shop output, since there judging the conversion logic. its meant to be around 4 hrs of work. ive never used powercenter so i want to properly understand the xml first before we write anything
+>
+> sample xml is here https://github.com/infinitelambda/flowline-pwc-demo
+> its based on the dbt jaffle shop project, we'll compare against it later https://github.com/dbt-labs/jaffle_shop_duckdb
+>
+> can you clone both into a reference/ folder (gitignore it) and go through the xml. no code yet. write up what you find in docs/mapping-analysis.md
+> - what the mapping actualy does, sources to targets
+> - every transformation in order - type, ports, expressions and the settings that change behaviour (join type, join condition, filter, group by, lookups etc)
+> - how the instances connect to eachother, a mermaid diagram would help
+> - which powercenter functions show up and what they would be in sql
+> - how this lines up with the jaffle shop models and where they differ
+>
+> if anything in the xml is unclear just say so dont guess. also check if python 3 is setup on here, thats what im planning to use
+
+All the later prompts are in [agent-transcript.md](agent-transcript.md), in order.
+
 ## Docs
 
 - [docs/mapping-analysis.md](docs/mapping-analysis.md): what the sample export contains, including its traps
